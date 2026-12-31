@@ -3694,6 +3694,10 @@ NOTEBOOK_ENTRIES = "<notebook>"
 NOTEBOOK_MODULES = "<notebook modules>"
 NOTEBOOK_LATER_MODULES = "<notebook later modules>"
 
+#: The key, there too, of the project modules that a driver script which
+#: defines no root imports for their effect (`_driver_modules`).
+DRIVER_MODULES = "<driver modules>"
+
 #: IPython's own names in a kernel's namespace (its input and output history
 #: and helpers): they change with every cell and are never the task's code.
 _IPYTHON_NAME = re.compile(
@@ -6258,7 +6262,7 @@ def _root_entries(
     notebook), itself to ``notebooks[id(namespace)] = (namespace, [(name,
     root)])``. A partial's bound functions and classes, and a bound method's
     function and class, are roots too. ``own``, when given, gets where each
-    root is defined, by the key of its entry (`_moved_roots`)."""
+    root is defined, by the key of its entry (`_moved_code`)."""
     import sys
     import types
 
@@ -6339,12 +6343,35 @@ def _script_entry(file: str, namespace: dict, names, objects) -> tuple[str, list
     return digest, imports
 
 
+def _driver_modules() -> list[str]:
+    """The project modules that this process's ``__main__`` script imports for
+    their effect (`_imports_for_effect`). For a script that defines no root (it
+    imports the task): one that does counts them in its digest."""
+    import ast
+    import sys
+
+    namespace = _module_attr(sys.modules.get("__main__"), "__dict__") or {}
+    file, package = namespace.get("__file__"), namespace.get("__package__")
+    if (
+        not isinstance(file, str)
+        or not file.endswith(".py")
+        or _foreign_by_path(file, "__main__")
+    ):
+        return []
+    tree = ast.parse(Path(file).read_bytes())
+    pairs = _import_pairs(ast.Module(body=_imports_for_effect(tree), type_ignores=[]))
+    package = package if isinstance(package, str) else None
+    return _resolved(pairs, "__main__", False, package=package)
+
+
 def driver_script_entries(roots) -> dict:
     """The entries of the driver scripts the roots are defined in, taken in
     the driver when a run starts: ``{file: (digest, imports, package)}``, and
     for roots defined in a notebook ``{NOTEBOOK_ENTRIES: {key: digest},
     NOTEBOOK_MODULES: [module, ...], NOTEBOOK_LATER_MODULES: [module, ...]}``
-    (``_notebook_record``; no script path can be those keys). A
+    (``_notebook_record``; no script path can be those keys), and where the
+    driver script defines none of them ``{DRIVER_MODULES: [module, ...]}``
+    (``_driver_modules``). A
     parallel worker runs the driver's pickled script functions, so the
     driver's view of the script is the one that runs; the runner ships these
     to every cell, so an edit to the script while the sweep runs is not
@@ -6382,6 +6409,8 @@ def driver_script_entries(roots) -> dict:
                 out[NOTEBOOK_MODULES],
                 out[NOTEBOOK_LATER_MODULES],
             ) = _notebook_record(notebooks)
+        if not scripts and (modules := _driver_modules()):
+            out[DRIVER_MODULES] = modules
         return out
     except Exception as error:  # noqa: BLE001 - each cell takes its own, as warned here
         warn_best_effort(
@@ -6519,6 +6548,8 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
         seeds[:0] = modules
     else:
         later = []
+    driver = (scripts_given or {}).get(DRIVER_MODULES)
+    seeds += driver if type(driver) is list else []
     # Two passes: the first is main's seeds in main's order, so it keeps what
     # main's record kept; the second, with what is left of the bound, what
     # only this record reads (the notebook's later modules).
