@@ -5,9 +5,6 @@ from joblib import Parallel, delayed
 from model import train
 from probe import report  # probe
 
-METHODS = ["logistic", "forest"]
-N_TRAIN = [100, 400]
-SEEDS = [0, 1, 2]
 FINISHED = "attributes.status = 'FINISHED'"
 
 
@@ -24,8 +21,8 @@ def cell(**params):
 if __name__ == "__main__":
     mlflow.set_experiment("digits")
     Parallel(n_jobs=1)(
-        delayed(cell)(method=method, n_train=n_train, seed=seed)
-        for method, n_train, seed in product(METHODS, N_TRAIN, SEEDS)
+        delayed(cell)(method=m, n_train=n, seed=s)
+        for m, n, s in product(["logistic", "forest"], [100, 400], [0, 1, 2])
     )
     runs = mlflow.search_runs(filter_string=FINISHED)
     runs = runs.rename(columns=lambda name: name.split(".", 1)[-1])

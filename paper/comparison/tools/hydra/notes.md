@@ -1,6 +1,6 @@
 # Hydra: hydra-core 1.3.8, hydra-joblib-launcher 1.2.0, Python 3.13
 
-Hydra's own: the grid (`config.yaml` 9-13), one directory per cell, the serial and parallel
+Hydra's own: the grid (`config.yaml` 5-9), one directory per cell, the serial and parallel
 launchers, the log and config of each cell. By hand: where a result goes, saving it, the skip
 (`sweep.py` 13-15) and the table (`sweep.py` 20-21). Quotes are from <https://hydra.cc/docs/1.3/>
 (the unversioned URLs show 1.4, a release candidate); paths are in the installed 1.3.8.
@@ -11,7 +11,7 @@ launchers, the log and config of each cell. By hand: where a result goes, saving
   used to store log files and save yaml configs."
 - **again**: 0 cells, by the hand-written skip. Hydra launches every cell each time, by default in
   a new directory (`tutorials/basic/running_your_app/working_directory/`: "Every time you run the
-  app, a new output directory is created."). `config.yaml` 7-8 give a cell the same directory in
+  app, a new output directory is created."). `config.yaml` 3-4 give a cell the same directory in
   every run, with Hydra's own `hydra.job.override_dirname`: "Enables the creation of an output
   directory which is based on command line overrides." (`configure_hydra/job/`). Without the skip
   (`sweep.py` 14 removed): 12 cells, right.
@@ -34,11 +34,12 @@ launchers, the log and config of each cell. By hand: where a result goes, saving
   installed, add hydra/launcher=joblib to your command line.").
 
 Choices. The grid is in `hydra.sweeper.params`, so that it is kept in a file and the harness can
-extend it; it can as well be typed, `python sweep.py -m method=logistic,forest ...`, five lines
+extend it, with a `+` because `config.yaml` does not declare the three parameters (declaring them
+takes three lines more); it can as well be typed, `python sweep.py -m method=logistic,forest ...`, five lines
 less in `config.yaml`. Hydra ships an experimental `PickleJobInfoCallback` that saves each cell's
 return value in `.hydra/job_return.pickle` (`hydra/experimental/callbacks.py`), meant for
 re-running a job; the skip must still be written, and must check the saved status, so it takes
-more code (38 lines against 27). `@hydra.main` returns nothing after a multirun, so the table is
+more code (11 lines more). `@hydra.main` returns nothing after a multirun, so the table is
 read from disk: a cell taken out of the grid stays in it.
 
 Questions

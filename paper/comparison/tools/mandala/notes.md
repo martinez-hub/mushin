@@ -47,7 +47,7 @@ in `S/deps/versioner.py:162`. `track_globals=False` avoids that, and no constant
 ## Questions
 
 - **SLURM**, **statistical tests**, **git commit or library versions**: none.
-- **Arrays**: no xarray; `ComputationFrame.df()` gives a DataFrame, `to_xarray` is by hand (line 18).
+- **Arrays**: no xarray; `ComputationFrame.df()` gives a DataFrame, `to_xarray` is by hand.
 - **More than a small sweep library**: programs of many memoized functions, queries over how results
   came about (`ComputationFrame`), all versions of the code with diffs, and the old results again when
   the code is put back. Its author: "The versioning system is currently not feature-rich and

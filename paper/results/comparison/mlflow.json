@@ -9,7 +9,7 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "sweep.py": 26
+  "sweep.py": 23
  },
  "probes": {
   "fresh": {
@@ -18,7 +18,7 @@
    "dataset right": true,
    "recorded": {
     "git commit": "mlflow.db",
-    "scikit-learn version": "mlruns/1/models/m-4087173c5e884fe1848fe45673b88b1e/artifacts/MLmodel",
+    "scikit-learn version": "mlruns/1/models/m-1717c152d9284172b8c623bbdd5fae17/artifacts/MLmodel",
     "files that are not text": [
      ".db",
      ".pkl",

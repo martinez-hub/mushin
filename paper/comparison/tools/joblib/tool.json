@@ -1,0 +1,12 @@
+{
+  "name": "joblib",
+  "packages": ["joblib", "pandas", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {"file": "sweep.py", "old": "n_jobs=1", "new": "n_jobs=2"},
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["dataset"],
+  "records_commit": false,
+  "slurm": "plugin",
+  "slurm source": "https://joblib.readthedocs.io/en/stable/user_guide/parallel.html"
+}

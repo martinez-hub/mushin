@@ -8,6 +8,6 @@
   "by_hand": ["dataset"],
   "records_commit": false,
   "commit note": "it keeps the nearest Git tag, not the commit",
-  "slurm": "yes",
+  "slurm": "plugin",
   "slurm source": "https://benchopt.github.io/stable/user_guide/distributed_run.html"
 }

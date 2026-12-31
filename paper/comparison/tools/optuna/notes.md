@@ -31,6 +31,12 @@ part is lines 30-35: keep COMPLETE and WAITING trials, queue the other cells.
 One copy at a time: it takes every RUNNING trial for dead. Two copies started together (tried with a dummy
 `train`) ran one cell twice and 11 points off the grid, since both count the same queue, and ended with an error.
 
+## The grid sampler instead (ran)
+`GridSampler` with `load_if_exists=True`, 22 lines, resumes the grid itself: 0 cells computed when run
+again, and 0 of 5 finished ones after the kill; both edits return the old results, as here. But a failed cell is never run again
+(0 computed by the next run, a hole in the dataset), and a seed added to the grid is not taken into the
+study (0 computed). So the script here queues the cells by hand.
+
 ## Questions
 - **SLURM**: does not submit. The user writes the sbatch file; workers share a storage: "launch it from multiple nodes or
   SLURM array jobs" (D/tutorial/20_recipes/014_ablation_study_by_optuna.html, with `BruteForceSampler`).

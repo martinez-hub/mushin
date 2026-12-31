@@ -8,7 +8,7 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "sweep.py": 17
+  "sweep.py": 16
  },
  "probes": {
   "fresh": {
@@ -56,9 +56,9 @@
   "edited_constant": {
    "exited 0": true,
    "cells whose score changed": 12,
-   "cells computed": 0,
-   "dataset right": false,
-   "dataset is the old one": true
+   "cells computed": 12,
+   "dataset right": true,
+   "dataset is the old one": false
   },
   "parallel": {
    "exited 0": true,

@@ -6,10 +6,6 @@ import pydantic
 from model import train
 from probe import report  # probe
 
-METHODS = ["logistic", "forest"]
-N_TRAIN = [100, 400]
-SEEDS = [0, 1, 2]
-
 
 class Cell(pydantic.BaseModel):
     method: str = "logistic"
@@ -24,11 +20,9 @@ class Cell(pydantic.BaseModel):
 
 if __name__ == "__main__":
     with Cell().infra.job_array() as cells:
-        for method, n_train, seed in product(METHODS, N_TRAIN, SEEDS):
-            cells.append(Cell(method=method, n_train=n_train, seed=seed))
-    rows = [
-        {**cell.model_dump(exclude={"infra"}), "accuracy": cell.accuracy()}
-        for cell in cells
-    ]
-    ds = pd.DataFrame(rows).set_index(["method", "n_train", "seed"]).to_xarray()
+        for m, n, s in product(["logistic", "forest"], [100, 400], [0, 1, 2]):
+            cells.append(Cell(method=m, n_train=n, seed=s))
+    rows = [(c.method, c.n_train, c.seed, c.accuracy()) for c in cells]
+    table = pd.DataFrame(rows, columns=["method", "n_train", "seed", "accuracy"])
+    ds = table.set_index(["method", "n_train", "seed"]).to_xarray()
     report(ds)  # probe

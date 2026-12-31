@@ -11,6 +11,6 @@
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
   "by_hand": [],
   "records_commit": true,
-  "slurm": "yes",
+  "slurm": "plugin",
   "slurm source": "https://martinez-hub.github.io/mushin/guides/slurm/"
 }

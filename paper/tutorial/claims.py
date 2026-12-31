@@ -131,9 +131,11 @@ def unused_code(p):
 
 
 def own_code(p):
-    """an edit to a helper in the function's own file counts"""
+    """an edit to a helper in the function's own file counts, and undoing it counts again"""
     assert p.cells() == 6
     p.edit("study.py", "    return x\n", "    return x + 1\n")
+    assert p.cells() == 6
+    p.edit("study.py", "    return x + 1\n", "    return x\n")
     assert p.cells() == 6
 
 

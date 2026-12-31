@@ -24,7 +24,13 @@ OUT = PAPER / "numbers.tex"
 #: What was measured with an installed mushin, which must share one environment:
 #: the report states it once for all of them.
 MEASURED = ("overhead", "crash", "edits", "tutorial", "claims")
-#: The changes of results/edits.json that the text names as not noticed.
+#: The changes of results/edits.json that make every old result wrong, as the
+#: text names them: those that mushin notices, and those that it does not.
+NOTICED = [
+    "the task function",
+    "a function in an imported module",
+    "a constant two imports away",
+]
 BLIND_SPOTS = [
     "a module loaded with \\code{importlib}",
     "a data file the task reads",
@@ -154,11 +160,11 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         ),
         "both edits, not told where to look": (
             those("edits", r"\yes{}", r"\yes{}$^{\dagger}$"),
-            {"mushin", "mandala"},
+            {"mushin", "mandala", "checkpointer"},
         ),
         "both edits, the file listed": (
             those("edits", r"\byhand{}"),
-            {"snakemake", "dvc"},
+            {"snakemake", "dvc", "redun"},
         ),
         "old results, a choice": (
             stale & {"experimaestro", "machinable", "exca"},
@@ -175,12 +181,33 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             },
             set(),
         ),
-        "one line shorter than ours": (
-            {name for name in lines if lines[name] < lines["mushin"]},
-            {"pipefunc"} if lines["pipefunc"] == lines["mushin"] - 1 else {None},
+        "the shortest script": (
+            {name for name in lines if lines[name] == min(lines.values())},
+            {"joblib"},
+        ),
+        "joblib stops at a failure and has no dataset": (
+            {"joblib"}
+            & those("failures", r"\no{}", r"\byhand{}")
+            & those("dataset", r"\byhand{}"),
+            {"joblib"},
+        ),
+        "the function's own source": (
+            those("edits", "function"),
+            {"joblib", "pipefunc"},
         ),
         "commits": ({"mushin"} & those("commit", r"\yes{}"), {"mushin"}),
-        "no commits": ({"pipefunc", "xyzpy"} & those("commit", r"\yes{}"), set()),
+        "no commits": (
+            {"joblib", "pipefunc", "xyzpy"} & those("commit", r"\yes{}"),
+            set(),
+        ),
+        "the version of scikit-learn": (
+            {
+                tool["id"]
+                for tool in tools
+                if tool["probes"]["fresh"]["recorded"]["scikit-learn version"]
+            },
+            {"experimaestro", "mlflow"},
+        ),
     }
     for sentence, (found, written) in said.items():
         if found != written:
@@ -188,6 +215,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
     return {
         "ReusingTools": word(len(reusing - {"mushin"})),
         "StaleTools": word(len(stale)),
+        "ShorterTools": word(sum(n < lines["mushin"] for n in lines.values())),
     }
 
 
@@ -266,10 +294,15 @@ def macros() -> dict[str, str]:
     # The first is a control, nothing changed, and no kind of change.
     kinds = [r for r in edits["changes"] if r["change"] != "nothing"]
     out["EditKinds"] = str(len(kinds))
-    altered = [r for r in kinds if r["needed"]]
-    out["EditAltered"] = word(len(altered))
-    out["EditRight"] = word(sum(r["right"] for r in altered))
-    out["EditMissed"] = word(sum(not r["right"] for r in altered))
+    # Every old result was wrong, and not only some cells new: what a cache that
+    # does not look at the code gets wrong.
+    stale = [r for r in kinds if r["needed"] == edits["cells"]]
+    out["EditStale"] = word(len(stale))
+    out["EditNoticed"] = word(sum(r["right"] for r in stale))
+    out["EditMissed"] = word(sum(not r["right"] for r in stale))
+    noticed = [r["change"] for r in stale if r["right"]]
+    if noticed != NOTICED or not all(r["right"] for r in kinds if r not in stale):
+        sys.exit(f"the text names other changes than mushin noticed: {noticed}")
     # Nothing to compute, and yet it did.
     out["EditNeedless"] = word(sum(r["ran"] > 0 for r in kinds if not r["needed"]))
     return out

@@ -35,7 +35,13 @@ python report.py
 ```
 
 Every result file names the versions it was measured with. The timings and the
-crash experiment vary from run to run; the others do not.
+crash experiment vary from run to run; the others do not. To see that for the
+comparison, run it once more into another folder and compare the two:
+
+```bash
+RESULTS=/tmp/again ../comparison/run_all.sh
+python report.py --against /tmp/again
+```
 
 ## Build it
 

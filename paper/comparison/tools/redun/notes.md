@@ -5,8 +5,8 @@ with a `train` that does not train; the rest was run with the probes.
 No telemetry in the source, but `redun run` tags each run with the AWS and Google Cloud account
 (`S/cli.py:850-866`): it asks AWS (with keys and no connection the run ends there, exit 1; stub)
 and starts `gcloud`. The two `--exclude-user` flags in `tool.json` stop both.
-By hand in `sweep.py`: the table (lines 16, 23-25). `cache=False` (line 14) is there because
-`report` must be called on every run; otherwise redun would reuse the dataset too.
+By hand in `sweep.py`: the table, and `model.py` in `hash_includes` (below). `cache=False` is there
+because `report` must be called on every run; otherwise redun would reuse the dataset too.
 
 ## Probes
 - **fresh**: 12 cells, right. Results and call graph go to SQLite, `.redun/redun.db`. The
@@ -15,7 +15,7 @@ By hand in `sweep.py`: the table (lines 16, 23-25). `cache=False` (line 14) is t
   <D/tags.html>. Only the command line does so; from Python pass `tags=`. No library versions.
 - **again**: 0 computed: "intermediate results are cached centrally and reused" <D/index.html>
 - **killed**: 5 finished, 0 again. Each result is saved as its cell ends (`S/scheduler.py:1892`).
-- **failing**: 11 finish, exit 1, the next run computes 1, by `catch_all` (line 26), off by
+- **failing**: 11 finish, exit 1, the next run computes 1, by `catch_all`, off by
   default: exceptions "are caught and processed only after all expressions succeed or fail"
   (`S/scheduler.py:2683`). Without it the others still run to their end, since the thread
   pool is waited for (`S/executors/local.py:152`), but those that end after the failure are
@@ -34,10 +34,10 @@ By hand in `sweep.py`: the table (lines 16, 23-25). `cache=False` (line 14) is t
 "By default, Tasks are hashed by their name, namespace, and source code." <D/tasks.html>
 | how `train` becomes a task | body | constant |
 | --- | --- | --- |
-| `task(...)(train)`, as in `sweep.py`: nothing declared | 12 | **0, stale** |
+| `task(...)(train)`: nothing declared | 12 | **0, stale** |
 | a task that calls `train`, nothing declared | **0, stale** | **0, stale** |
 | the same with `hash_includes=[train]` | 12 | **0, stale** |
-| `task(hash_includes=[SPLIT])(train)`, or `[File("model.py")]` | 12 | 12 |
+| `task(hash_includes=[File("model.py")])(train)`, as in `sweep.py`, or `[SPLIT]` | 12 | 12 |
 
 (cells computed; a stale dataset comes without a warning.) The docs say so: "redun cannot hash
 the contents of a plain Python function", so changes there "will not trigger re-execution. It
@@ -48,7 +48,9 @@ they only advise against "module variables". `File` covers all of `model.py`, no
 edit too; undoing an edit brings the old results back, 0 computed (all three: stub).
 
 ## Questions
-- **SLURM**: no, nor a plugin that I found. Executors: local, Docker, AWS Batch, AWS Glue,
+- **SLURM**: not in its documentation. A third party's redun-psij 0.1.1
+  (<https://pypi.org/project/redun-psij/>) submits command lines, not Python tasks, through PSI/J; not
+  run. Executors: local, Docker, AWS Batch, AWS Glue,
   Google Batch, Kubernetes (`S/executors/`, <D/executors.html>).
 - **Arrays or tables**: neither; any value is pickled, a Dataset too. **Statistical tests**: none.
 - **Code changes**: detected in the tasks themselves, see above.

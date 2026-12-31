@@ -6,8 +6,8 @@
   "rerun": ["sh", "-c", "yes | python sweep.py"],
   "parallel": {
     "file": "sweep.py",
-    "old": "    scores = []\n    for cell in product(*grid.values()):\n        with storage:  # each cell is saved at its end\n            scores.append(train(*cell))\n",
-    "new": "    from multiprocessing import Pool\n\n    def run(cell):\n        with storage:\n            return train(*cell)\n\n    with Pool(2) as pool:\n        scores = pool.map(run, product(*grid.values()), chunksize=1)\n"
+    "old": "    scores = []\n    for cell in product([\"logistic\", \"forest\"], [100, 400], [0, 1, 2]):\n        with storage:  # each cell is saved at its end\n            scores.append(train(*cell))\n",
+    "new": "    from multiprocessing import Pool\n\n    def run(cell):\n        with storage:\n            return train(*cell)\n\n    with Pool(2) as pool:\n        scores = pool.map(run, product([\"logistic\", \"forest\"], [100, 400], [0, 1, 2]), chunksize=1)\n"
   },
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
   "by_hand": ["answer", "dataset"],

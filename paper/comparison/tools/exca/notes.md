@@ -14,7 +14,7 @@ configuration such as an experiment/a training", and HOWTO's grid is its `job_ar
 - **recorded**: neither. Each cell has `config.yaml`, `uid.yaml`, `full-uid.yaml`: parameters only.
   `workdir={"copied": [...], "log_commit": True}` writes the commit, but only when a `cluster` is set
   (`task.py:270,368`), and as `git rev-parse --short` (`workdir.py:130`), which the probe's search for
-  the full hash would miss. Not run.
+  the full hash would miss. Ran with `cluster="local"`: it writes `git-hashes.log`.
 - **killed**: exca's own. Without a cluster, `job.pkl` is written once the cell has ended
   (`task.py:364,376`), so a killed cell has no result in any mode. With `cluster="local"` it is
   written at submission and a killed job counts as failed: run again (ran), "retry" ends right and

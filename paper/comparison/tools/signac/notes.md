@@ -13,12 +13,12 @@ conditions and pool, takes 17 lines to flow's 19 and gives the same probe result
 
 - **fresh**: right. Each cell is a signac *job*: a directory `workspace/<hash of the
   state point>` with the parameters and a job document, both JSON (the tool's).
-  By hand: the grid loop (24-25) and pandas' `set_index(...).to_xarray()` (28). Commit
+  By hand: the grid loop and pandas' `set_index(...).to_xarray()`. Commit
   and versions are not recorded by default. The tool can record the commit: with
   `@TrackOperations(strict_git=False).install_operation_hooks(Study)` (two lines, and
   GitPython) it is in each job's `signac_execution_history.log`; library versions are
   not. S/hooks.html: "a user may record the git commit ID upon the start of an operation".
-- **again**: 0 cells. The tool's own rule, on a condition we write (line 16): "An
+- **again**: 0 cells. The tool's own rule, on a condition we write (the `post` line): "An
   operation is only executed if all preconditions are met, and at at least one
   postcondition is not met." (F, sic)
 - **killed**: nothing lost. The document is written after each cell, to a temporary

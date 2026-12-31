@@ -1,13 +1,9 @@
-method: ???
-n_train: ???
-seed: ???
-
 hydra:
   sweep:
     dir: results
     subdir: ${hydra.job.override_dirname}
   sweeper:
     params:
-      method: logistic,forest
-      n_train: 100,400
-      seed: 0,1,2
+      +method: logistic,forest
+      +n_train: 100,400
+      +seed: 0,1,2
