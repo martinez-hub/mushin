@@ -232,8 +232,11 @@ def write_cell_status(
         code_deps = joined_project_records(prior.get("code_deps"), code_deps)
     if code_deps is not None:
         # Not where this run's task is defined, which only this run's
-        # comparisons read (`_record`).
-        payload["code_deps"] = {k: v for k, v in code_deps.items() if k != "roots"}
+        # comparisons read (`_record`). A damaged record can hand on one that
+        # is no dict.
+        if isinstance(code_deps, dict):
+            code_deps = {k: v for k, v in code_deps.items() if k != "roots"}
+        payload["code_deps"] = code_deps
     _atomic_write_json(Path(cell_dir) / STATUS_FILE, payload)
 
 
@@ -6789,6 +6792,8 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
     - A ``_target_`` in the driver script (``run:Net (script)``), which the
       config names without the script's name: compared with the one of the
       same name that is gone."""
+    # What a damaged record holds in place of a digest matches none.
+    prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
     moved = [key for key in roots if key in code and key not in prior]
     changed: list[str] = []
     renamed: set[str] = set()  # the digests of the roots' files, by either name

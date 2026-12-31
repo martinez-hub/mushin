@@ -20,6 +20,8 @@ from mushin._resume import (
     changed_project_code,
     driver_script_entries,
     project_fingerprints,
+    read_cell_status,
+    write_cell_status,
 )
 from test_resume_notebook import Kernel
 
@@ -165,6 +167,25 @@ def test_a_renamed_package_is_compared_file_by_file(code):
     assert changed_project_code(prior, package("mushin_t_two", 3)) == [
         "mushin_t_two.model (file)"
     ]
+
+
+def test_a_damaged_record_is_no_reason_to_stop(code, tmp_path):
+    """What it holds in place of a digest names nothing, so the cell runs; and
+    a record that is no record is written back as it is."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    now = code.module("mushin_t_tasks")
+    for value in (["x"], {"x": 1}, None, 3):
+        changed = changed_project_code({"code": {"old (file)": value}}, now)
+        assert changed == [
+            "mushin_t_tasks (file), which the cell's record does not name"
+        ]
+        same = changed_project_code({"code": {"mushin_t_tasks (file)": value}}, now)
+        assert "mushin_t_tasks (file)" in same
+    for deps in ("garbled", ["x"], 3):
+        write_cell_status(
+            tmp_path, status="completed", combo={}, attempt=1, code_deps=deps
+        )
+        assert read_cell_status(tmp_path)["code_deps"] == deps
 
 
 def test_a_module_only_one_run_imported_is_no_edit(code):
