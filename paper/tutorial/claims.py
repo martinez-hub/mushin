@@ -34,7 +34,7 @@ def own_helper(x):
     return x
 
 @mushin.sweep
-def study(x, seed, scale=1):
+def study(x, seed, scale=1, note=0):
     open(os.environ["CELLS"], "a").write("cell\\n")
     if x == 2 and "FAIL" in os.environ:
         raise RuntimeError("this cell fails")
@@ -139,6 +139,29 @@ def own_code(p):
     assert p.cells() == 6
     p.edit("study.py", "    return x + 1\n", "    return x\n")
     assert p.cells() == 6
+
+
+def own_comment(p):
+    """a comment counts inside the swept function, and not elsewhere in its file"""
+    assert p.cells() == 6
+    p.edit("study.py", "def own_helper(x):\n", "def own_helper(x):\n    # a comment\n")
+    assert p.cells() == 0
+    p.edit("study.py", "note=0):\n", "note=0):\n    # a comment\n")
+    assert p.cells() == 6
+
+
+def fixed_values(p):
+    """an argument that is not swept is a number, a string, a boolean or a list in hydra_list, and run refuses a bare list, a dict, an array, None, and swept classes or functions"""
+    for value in ("2", "0.5", "True", "'text'", "mushin.hydra_list([1, 2])"):
+        assert p.cells(f"dict(note={value}, working_dir='new')") == 6, value
+    for value in ("[1, 2]", "{'a': 1}", "__import__('numpy').arange(2)", "None"):
+        code, _, err, count = p.python("study.py", f"dict(note={value})")
+        assert code == 1 and count == 0 and "TypeError" in err, (value, err)
+    for value in ("[int, float]", "[len, max]"):
+        code, _, err, count = p.python(
+            "study.py", f"dict(note=mushin.multirun({value}))"
+        )
+        assert code == 1 and count == 0 and "TypeError" in err, (value, err)
 
 
 def settings(p):
@@ -484,6 +507,15 @@ def one_run(p):
         assert (code, count) == (1, 0), err
 
 
+def killed_running(p):
+    """show still lists a cell that was killed while it was computing as running"""
+    p.edit(*SLEEPS)
+    with under_way(p):
+        pass
+    _, out, err, _ = p.python("-c", "import mushin; print(mushin.show('out'))")
+    assert "1 running" in out and "not finished" in out, out + err
+
+
 def record_lost(p):
     """a cell that lost its record runs again, but not (the gap) if a killed resume had copied it and the copy lost its record too"""
 
@@ -560,7 +592,7 @@ CLAIMS = [
     *(settings, blind_spots, notebook, installed_package, failure, failure_nan),
     *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
     collect_first,
-    record_lost,
+    *(record_lost, own_comment, fixed_values, killed_running),
 ]
 
 

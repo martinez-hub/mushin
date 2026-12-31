@@ -164,7 +164,7 @@ def main():
             project / "digits.csv"
         ).read_text() == serial
 
-        # The models change: every cell runs again, and says why.
+        # The models change: every cell runs again, with a warning.
         shutil.copy(HERE / "digits.py", project)
         edit(project, "digits.py", "range(10)", "range(12)")
         edit(project, "models.py", "SVC()", "SVC(C=10)")
@@ -172,7 +172,6 @@ def main():
         facts["the models changed"] = computed()
         warned = [x for x in err.splitlines() if "UserWarning: resume:" in x]
         assert len(warned) == 144, len(warned)
-        keep("changed", warned[0].split("UserWarning: ")[1] + "\n")
 
         # The study as it was, as SLURM jobs: submitted and left, then collected.
         for file in ("models.py", "digits.py"):

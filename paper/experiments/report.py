@@ -55,10 +55,7 @@ def count(n: int) -> str:
 
 
 def word(n: int) -> str:
-    small = (
-        "zero one two three four five six seven eight nine ten eleven twelve "
-        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty"
-    ).split()
+    small = "zero one two three four five six seven eight nine ten".split()
     return small[n] if n < len(small) else str(n)
 
 
@@ -252,8 +249,8 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         "ReusingTools": word(len(reusing - {"mushin"})),
         "StaleTools": word(len(stale)),
         "ShorterTools": word(sum(n < lines["mushin"] for n in lines.values())),
-        "PipefuncLines": word(lines["pipefunc"]),
-        "JoblibLines": word(lines["joblib"]),
+        "PipefuncLines": str(lines["pipefunc"]),
+        "JoblibLines": str(lines["joblib"]),
     }
 
 
@@ -372,6 +369,7 @@ def macros() -> dict[str, str]:
     if needless != NEEDLESS:
         sys.exit(f"the text names other needless work: {needless}")
     out["EditNeedless"] = word(len(needless))
+    out["EditRight"] = word(len(kinds) - len(stale) - len(needless))
     return out
 
 
