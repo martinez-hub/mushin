@@ -251,7 +251,7 @@ _PIECES += ["\uff10", "\uff15", "\u0668", "\u096e", "\u00b2", "\uff0e", "\u2212"
 _PIECES += ["\uff0d", "\uff0f", "\uff05", ":", "\u00b7", "\u066b", "~", "x"]
 _PIECES += [" ", "\t", "\u00a0", "\u202f", "\u3000", " / ", " - ", " \u2013 "]
 _PIECES += [" to ", " or ", " out of ", " (out of ", ")", " of ", " percent"]
-_PIECES += ["\uff0b", ", ", "; ", " x ", " = ", " e", "\n", " -\n"]
+_PIECES += ["\uff0b", ", ", "; ", " x ", " = ", " e", "\n", " -\n", "\u00bd"]
 _RUN = st.lists(st.sampled_from(_PIECES), min_size=1, max_size=6).map("".join)
 _BEFORE = ["", "score: ", "score=", "the score: ", "verdict: score: ", " "]
 _BEFORE += ["**score:** ", "final_score: ", "**", "score\uff1a", "yes, score: "]
@@ -266,9 +266,9 @@ _AFTER += [" (on a 0-1 scale)", " on a 1-10 scale", ", 2 issues"]
 # a digit being any character str.isdigit() calls one) with an optional
 # sign, joined by characters other than whitespace, by blanks, or by a slash,
 # a dash or a tilde, `to`, `or` or `out of`, blanks around them.
-# A digit: a decimal one (\d, str.isdecimal) or a superscript or subscript
-# one, which str.isdigit() calls a digit too.
-_D = "[\\d\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]"
+# A digit: a decimal one (\d, str.isdecimal), a superscript or subscript
+# one, which str.isdigit() calls a digit too, or a fraction.
+_D = "[\\d\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089\u00bd]"
 _B = "[ \t\u00a0\u202f\u3000]"  # the blanks the pieces hold
 _S = "[-+\u2212\uff0d\uff0b]"  # the signs they hold
 _P = "[.\uff0e\u066b]"  # the points
@@ -289,6 +289,11 @@ _ONE_NUMBER = re.compile(
 )
 
 
+# A point after a number that can take none (it has one, or an exponent) ends
+# its sentence, as in "0.8. 5 reasons", when a blank follows.
+_SENTENCE_END = re.compile(rf"((?:{_P}\d+|\de{_S}?\d+)){_P}(?=\s|\Z)")
+
+
 def _exact(number: str) -> Fraction:
     number = "".join(
         str(unicodedata.decimal(c)) if c.isdecimal() else c for c in number
@@ -303,6 +308,7 @@ def _run_values(text: str) -> set[float]:
     """The value in [0, 1] of each whole maximal numeric run in ``text``
     that is one number (a percent sign after it divides it by 100)."""
     values = set()
+    text = _SENTENCE_END.sub(r"\1\n", text)
     for run in _MAXIMAL_RUN.finditer(text):
         # A point that ends it may end the sentence instead ("score: 1e-3.").
         m = _ONE_NUMBER.fullmatch(run.group(0)) or _ONE_NUMBER.fullmatch(
@@ -348,6 +354,12 @@ def _run_values(text: str) -> set[float]:
 @example(before="score: ", run="\u0660\u066b\u0668", after="")
 @example(before="no. score: ", run="\uff10\uff0e\uff19", after="")
 @example(before="yes, score: ", run="\u22120.0", after="")
+# (#658) A point of those scripts that ends a number, before a second one;
+# a fraction; and a point that ends a sentence, before a dash.
+@example(before="score: ", run="0\uff0e 0", after="")
+@example(before="score: ", run="1\u066b 5", after="")
+@example(before="score: ", run="1\u00bd", after="")
+@example(before="score: ", run="0.8e-0. \u2013 0", after="")
 # (L3) A rank, and a number on a scale.
 @example(before="score: ", run="1 of 5", after="")
 @example(before="score: ", run="1 out of 10", after="")
@@ -370,6 +382,44 @@ def test_a_returned_score_is_a_whole_maximal_numeric_run_never_a_prefix(
     except ValueError:
         return
     assert got in _run_values(reply.strip().lower())
+
+
+# The forms a judge may write an ASCII character in, other than itself.
+_FORMS = {chr(c - 0xFEE0): [chr(c)] for c in range(0xFF01, 0xFF5F)}
+_FORMS["-"] += ["\u2212"]
+_FORMS[","] += ["\u3001", "\uff64", "\u060c"]
+_FORMS[";"] += ["\u061b"]
+_FORMS["%"] += ["\u066a"]
+_FORMS["."] += ["\u066b"]
+_FORMS[" "] = ["\u3000"]
+_IN_ASCII = str.maketrans({form: c for c, fs in _FORMS.items() for form in fs})
+
+
+@settings(deadline=None)
+@given(
+    before=st.sampled_from(_BEFORE),
+    run=_RUN,
+    after=st.sampled_from(_AFTER),
+    pick=st.randoms(use_true_random=False),
+)
+def test_a_reply_reads_the_same_in_any_form_of_its_characters(before, run, after, pick):
+    """A reply written with fullwidth characters, a minus sign, or another
+    script's commas, semicolon, percent sign and decimal separator reads as it
+    does in ASCII, and is refused where that is.
+
+    Regression (#658): each pattern named the forms it read, and some left
+    one out. "score: 0\uff0e 9", "score: 0.5, 0.8 \uff0e" and "score: 0.5\uff0c 0.8"
+    returned the first of their two numbers."""
+
+    def read(reply):
+        try:
+            return parse_score(reply)
+        except ValueError:
+            return None
+
+    reply = (before + run + after).translate(_IN_ASCII)
+    written = "".join(pick.choice([c, *_FORMS.get(c, [])]) for c in reply)
+    assert read(written) == read(reply)
 
 
 @pytest.mark.parametrize(
@@ -790,7 +840,29 @@ _REVIEWED = [
     ('score: \u201c0.8"', "closed by"),
     ("no. score: \u0660\u066b\u0669", 0.9),  # main: 0.0
     ("score: \u0660\u066b\u0668\u066b\u0663", "not one number"),
-    ("score: \u066b5", "not a number"),
+    ("score: \u066b5", 0.5),  # refused before #658
+    # (#658) A form the number before it was read without: the first of two
+    # numbers, of a list or of an operation was the score.
+    ("score: 0\uff0e 9", "not one number"),  # was 0.0
+    ("score: 1\u066b 5", "not one number"),  # was 1.0
+    ("score: 0.5, 0.6 \uff0e", "not one number"),  # was 0.5
+    ("score: 0.5\uff0c 0.6", "not one number"),  # was 0.5
+    ("score: 0.5\u3001 0.6\u3002", "not one number"),  # was 0.5
+    ("score: 0.5\uff1b 0.6", "not one number"),  # was 0.5
+    ("score: 0.5\u060c 0.6", "not one number"),  # was 0.5
+    ("score: 0.5 \uff0b 0.3", "not one number"),  # was 0.5
+    ("score: 0.5 \uff0a 2", "not one number"),  # was 0.5
+    ("score: 1\u00bd", "not one number"),  # was 1.0
+    ("score: 1\u066a", 0.01),  # was 1.0
+    ("score\uff1a\uff10\uff0e\uff18\u3002", 0.8),
+    ("score: 0.8\u3002 5 reasons", 0.8),
+    ("score: 1\u3002 5 reasons", 1.0),
+    ("score: 0\u30028", "not one number"),
+    ("1\u3002", 1.0),  # was refused
+    ("score: \uff080.8\uff09", 0.8),  # was refused
+    ("\uff59\uff45\uff53", 1.0),  # was refused
+    ('{"score": "\uff18\uff0f\uff11\uff10"}', 0.8),
+    ('{"score": "0.8", "why": "\uff02\uff5d\uff0c"}', 0.8),
     ("score: \uff0b0.5", 0.5),  # main: refused
     ("\uff0b1", 1.0),  # main: refused
     ("score: 0.8, 2 minor issues", 0.8),

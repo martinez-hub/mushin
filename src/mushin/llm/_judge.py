@@ -26,38 +26,44 @@ from typing import Any
 # literal stays ASCII as mushin's runtime strings must
 # (tests/test_console_encoding.py), and `re` reads the escapes.
 _BLANK = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-# A sign: `+` or `-`, or a minus sign (U+2212), a fullwidth hyphen-minus
-# (U+FF0D) or a fullwidth plus sign (U+FF0B) directly before a digit, which
-# a judge writing typeset or fullwidth text uses for `-` and `+`.
-# Spelled by code point, since they are matched as characters too (`_SIGNS`),
-# not only in a pattern: a literal would not be ASCII.
-_WIDE_SIGNS = "".join(map(chr, (0x2212, 0xFF0D, 0xFF0B)))
-_SIGN = rf"(?:[+-]|[{_WIDE_SIGNS}](?=\d))"
-# A point: `.`, or between two digits a fullwidth full stop (U+FF0E) or an
-# Arabic decimal separator (U+066B), as a judge writing those forms uses.
-_POINTS = "".join(map(chr, (0xFF0E, 0x066B)))  # by code point, as `_WIDE_SIGNS`
+# The forms other than ASCII that a judge writes an ASCII character in: the
+# fullwidth ones (U+FF01 to U+FF5E), a minus sign, and the ideographic and
+# Arabic commas, semicolon, percent sign and decimal separator. `_fold` turns
+# each into its ASCII form before any rule reads the reply, so the patterns
+# below name ASCII forms only. A form that one pattern named and another did
+# not was read in part: "0.5, 0.6" with fullwidth commas gave 0.5 (#658).
+# By code point: the literals of this file stay ASCII. An ideographic full
+# stop is not here: it ends a sentence, and is never a decimal point.
+_FOLDED = {c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}
+_FOLDED |= {0x2212: "-", 0x3001: ",", 0xFF64: ",", 0x060C: ",", 0x061B: ";"}
+_FOLDED |= {0x066A: "%", 0x066B: "."}
+
+
+def _fold(text: str) -> str:
+    """``text`` in lower case, in the ASCII forms of its characters
+    (`_FOLDED`)."""
+    return text.lower().translate(_FOLDED)
+
+
 # An unsigned number: digits with an optional point and more digits (`1.`,
 # `0.25`), or a point and digits (`.5`), then an optional exponent (`1e-3`).
 # A digit is any Unicode decimal digit (`\d` in a str pattern, as
-# str.isdecimal: `０.８`, `٠.٨`), read by its value.
-_UNSIGNED = rf"(?:\d+(?:\.\d*|[{_POINTS}]\d+)?|\.\d+)(?:e{_SIGN}?\d+)?"
-_NUM = rf"\d+(?:[.{_POINTS}]\d+)?"  # a number as a scale's end is written
-# The range marks: a hyphen, the dashes, a minus sign, the tildes.
-_DASHES = (
-    r"\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"  # raw, as `_BLANK`
-)
+# str.isdecimal: `٠.٨`), read by its value.
+_UNSIGNED = r"(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?"
+_NUM = r"\d+(?:\.\d+)?"  # a number as a scale's end is written
+# The range marks: a hyphen, the dashes, the tildes.
+_DASHES = r"\-\u2010\u2011\u2012\u2013\u2014~\u301c"  # raw, as `_BLANK`
 # A score as a judge writes it: a number, signed or not, then optionally an
 # N-point scale (`8/10`, `8 / 10`, `8 out of 10`, `8 (out of 10)`) or a
-# percent (`80%`, `80 percent`), the slash and the percent sign in their
-# fullwidth forms too. The match is the longest, so a token that may not
-# stop where it does (below) is refused rather than read as a shorter one:
-# "1e-3" is not 1, nor "0,8" 0.
+# percent (`80%`, `80 percent`). The match is the longest, so a token that
+# may not stop where it does (below) is refused rather than read as a shorter
+# one: "1e-3" is not 1, nor "0,8" 0.
 _TOKEN = re.compile(
-    rf"(?P<num>{_SIGN}?{_UNSIGNED})"
-    rf"(?:{_BLANK}*[/\uff0f]{_BLANK}*(?P<den>{_UNSIGNED})"
+    rf"(?P<num>[+-]?{_UNSIGNED})"
+    rf"(?:{_BLANK}*/{_BLANK}*(?P<den>{_UNSIGNED})"
     rf"|{_BLANK}+out{_BLANK}+of{_BLANK}*(?P<out>{_UNSIGNED})"
     rf"|{_BLANK}*\({_BLANK}*out{_BLANK}+of{_BLANK}*(?P<paren>{_UNSIGNED}){_BLANK}*\)"
-    rf"|{_BLANK}*(?P<pct>[%\uff05]|percent\b|per{_BLANK}+cent\b))?"
+    rf"|{_BLANK}*(?P<pct>%|percent\b|per{_BLANK}+cent\b))?"
 )
 # Markdown emphasis or code marks (`*`, `_`, a backtick): none can be part of
 # a number. A label may hold them before its colon ("**score**: 0.8"), and a
@@ -73,18 +79,19 @@ _WRAPS = {'"': '"', "'": "'", "(": ")", "[": "]"}
 _WRAPS |= {chr(0x201C): chr(0x201D), chr(0x2018): chr(0x2019)}  # by code point
 # Rule 2's label: `score`, not after a letter or digit ("final_score" is
 # one, as `_` joins words; "subscore" is not), then marks and blanks, then a
-# colon or an equals sign, ASCII or fullwidth. Nothing else is a label: not
+# colon or an equals sign. Nothing else is a label: not
 # "score of 1" in prose, nor "Score (1-10):", nor a quoted JSON key.
-_LABEL = re.compile(rf"(?<![^\W_])score{_PADDED}[:=\uff1a\uff1d]")
+_LABEL = re.compile(rf"(?<![^\W_])score{_PADDED}[:=]")
 # Rule 3's verdict: `yes` or `no`, a whole word, opening the reply after
 # optional marks ("**No.**").
 _VERDICT = re.compile(r"[*_`]*(yes|no)\b")
 
 # What a number may not run into, since the reply then holds a longer run
 # whose value is not that number, or a second number beside it, and
-# reading the first would be a guess. A digit here is any character
-# str.isdigit() calls one, so a superscript continues a number ("0.9²" is
-# neither 0.9 nor 0.92). A number is refused when it is followed
+# reading the first would be a guess. A digit here is any character that
+# writes one (`_is_digit`), so a superscript or a fraction continues a number
+# ("0.9²" is neither 0.9 nor 0.92, and "1½" not 1). A number is refused when
+# it is followed
 #
 # - by characters other than whitespace and then a digit, which join it to
 #   more of one: `0.5.3`, `0,8`, `8/10/2`, `1_000`, `1:2`, `0·8`, `0x1`,
@@ -106,22 +113,18 @@ _VERDICT = re.compile(r"[*_`]*(yes|no)\b")
 #   "0.8, 2 minor issues" is a score and a count;
 # - by `of` and a number ("1 of 5" may be a rank, "80% of 10" a share: of
 #   what?), or by `out of` and no number it reads ("1 out of ten").
-# Any sign a number may start with, and as a character class (escaped:
-# "+-\u2212" in one would be a range of characters).
-_SIGNS = f"+-{_WIDE_SIGNS}"
-_ANY_SIGN = f"[{re.escape(_SIGNS)}]"
-_THEN_NUMBER = rf"{_BLANK}*{_ANY_SIGN}?[.{_POINTS}]?"  # then a digit, checked apart
+_THEN_NUMBER = rf"{_BLANK}*[+-]?\.?"  # then a digit, checked apart
 # Blanks, Markdown marks around them aside ("**0.8** 2"), and a sign or a point.
-_BLANKS_ON = re.compile(rf"(?:[*_`]|{_BLANK})*{_BLANK}[*_`]*{_ANY_SIGN}?[.{_POINTS}]?")
-_BLANK_E_ON = re.compile(rf"{_BLANK}+[e\uff45]")
+_BLANKS_ON = re.compile(rf"(?:[*_`]|{_BLANK})*{_BLANK}[*_`]*[+-]?\.?")
+_BLANK_E_ON = re.compile(rf"{_BLANK}+e")
 _JOINED_ON = re.compile(
-    rf"(?:[*_`]|{_BLANK})*(?:[/\uff0f{_DASHES}]|(?<={_BLANK})(?:to|or)(?={_BLANK}))"
+    rf"(?:[*_`]|{_BLANK})*(?:[/{_DASHES}]|(?<={_BLANK})(?:to|or)(?={_BLANK}))"
     rf"{_THEN_NUMBER}"
 )
-_OPERATOR_ON = re.compile(rf"{_BLANK}*[x\u00d7*+=\uff1d]{_THEN_NUMBER}")
+_OPERATOR_ON = re.compile(rf"{_BLANK}*[x\u00d7*+=]{_THEN_NUMBER}")
 _OPEN_RANGE = re.compile(rf"(?:[*_`]|{_BLANK})*[{_DASHES}]{_BLANK}*(?:\n|\Z)")
-_LISTED = rf"{_BLANK}*[,;]{_BLANK}*{_ANY_SIGN}?{_UNSIGNED}(?:{_BLANK}*[%\uff05])?"
-_LINE_END = rf"(?:[.!*_`)\]>\"'\u201d\u2019\u00bb]|{_BLANK})*(?:\n|\Z)"
+_LISTED = rf"{_BLANK}*[,;]{_BLANK}*[+-]?{_UNSIGNED}(?:{_BLANK}*%)?"
+_LINE_END = rf"(?:[.\u3002!*_`)\]>\"'\u201d\u2019\u00bb]|{_BLANK})*(?:\n|\Z)"
 _LIST_ON = re.compile(rf"{_LISTED}(?:{_LISTED}|{_LINE_END})")
 # Two blank runs are never adjacent in a pattern here: with only optional
 # items between them, a failed match tries every way of splitting a run of
@@ -130,8 +133,9 @@ _LIST_ON = re.compile(rf"{_LISTED}(?:{_LISTED}|{_LINE_END})")
 _OF_ON = re.compile(rf"{_PADDED}(?:[(,]{_BLANK}*)?of(?![^\W\d_]){_THEN_NUMBER}")
 _OUT_OF_ON = re.compile(rf"{_PADDED}(?:[(,]{_BLANK}*)?out{_BLANK}+of(?![^\W\d_])")
 # What may follow a leading bare integer that is the whole reply: blanks,
-# Markdown marks, and a full stop or an exclamation mark ("1.", "1!").
-_TRAILER = re.compile(rf"(?:[.!*_`]|{_BLANK})*")
+# Markdown marks, and a full stop (an ideographic one too) or an exclamation
+# mark ("1.", "1!").
+_TRAILER = re.compile(rf"(?:[.\u3002!*_`]|{_BLANK})*")
 # A label counts only outside braces: inside them ("No. The candidate wrote
 # {score: 0.9}.") it quotes something. Braces are counted outside code (a
 # run of backticks to the next run of as many: an inline span or a fence),
@@ -145,7 +149,7 @@ _BRACES = re.compile(r"\\[{}]|[{}]")
 # Markdown heading that ends in `score` over a line that opens with a
 # number; a label inside braces.
 _WORD = re.compile(r"(?<![^\W_])score(?![^\W\d_])")
-_AHEAD = re.compile(rf"{_ANY_SIGN}?[.{_POINTS}]?\d")
+_AHEAD = re.compile(r"[+-]?\.?\d")
 _XML = re.compile(r"<score\s*>(.{0,1000}?)</score\s*>", re.S)
 
 # The scale rule: a reply that names a scale with numbers other than 0 to 1
@@ -173,15 +177,21 @@ _STATED = (
 )
 _HEADER = re.compile(
     rf"(?<![^\W_])score{_PADDED}[(\[]{_BLANK}*(?P<lo>{_NUM}){_TO}(?P<hi>{_NUM})"
-    rf"{_BLANK}*[)\]]{_PADDED}[:=\uff1a\uff1d]"
+    rf"{_BLANK}*[)\]]{_PADDED}[:=]"
 )
 # A JSON key and string read as prose for the scale rule: a quote or an
 # underscore as a blank, so '"rating_scale": "1-10"' names a 1-10 scale.
 _AS_BLANKS = str.maketrans('"_', "  ")
 
 
+def _is_digit(c: str) -> bool:
+    """Whether ``c`` is a digit of any script, or a superscript, a fraction or
+    a circled number."""
+    return c.isdigit() or unicodedata.category(c) == "No"
+
+
 def _digit_at(text: str, i: int) -> bool:
-    return i < len(text) and text[i].isdigit()
+    return i < len(text) and _is_digit(text[i])
 
 
 def _then_digit(pattern: re.Pattern, text: str, j: int) -> bool:
@@ -194,14 +204,14 @@ def _runs_on(text: str, j: int) -> bool:
     second number follows it (the list above)."""
     k = j  # characters other than whitespace, one of them a digit
     while k < len(text) and not text[k].isspace():
-        if text[k].isdigit():
+        if _is_digit(text[k]):
             return True
         k += 1
-    if text[j : j + 1] in ("e", chr(0xFF45)) and text[j + 1 : j + 2] in tuple(_SIGNS):
+    if text[j : j + 1] == "e" and text[j + 1 : j + 2] in ("+", "-"):
         return True
     e = _BLANK_E_ON.match(text, j)
     if e is not None and (
-        text[e.end() : e.end() + 1] in tuple(_SIGNS) or _starts_number(text, e.end())
+        text[e.end() : e.end() + 1] in ("+", "-") or _starts_number(text, e.end())
     ):
         return True
     return (
@@ -214,8 +224,8 @@ def _runs_on(text: str, j: int) -> bool:
 def _starts_number(text: str, i: int) -> bool:
     """Whether ``text`` at ``i`` is a digit, or a sign or a point and a
     digit, or both (`-.5`)."""
-    i += text[i : i + 1] in tuple(_SIGNS)
-    i += text[i : i + 1] in (".", *_POINTS)
+    i += text[i : i + 1] in ("+", "-")
+    i += text[i : i + 1] == "."
     return _digit_at(text, i)
 
 
@@ -350,25 +360,10 @@ class _Number:
         return float(value) if value <= 1 else None
 
 
-# How a number's characters other than ASCII ones read: a Unicode decimal
-# digit as its value (below), a fullwidth full stop or an Arabic decimal
-# separator as a point, a minus sign or a fullwidth hyphen-minus as `-`, a
-# fullwidth plus sign as `+`.
-_ASCII = {
-    chr(0xFF0E): ".",
-    chr(0x066B): ".",
-    chr(0x2212): "-",
-    chr(0xFF0D): "-",
-    chr(0xFF0B): "+",
-}  # by code point, as `_WIDE_SIGNS`
-
-
 def _decimal(text: str) -> tuple[Fraction, int]:
     """``text``, an `_UNSIGNED` number with an optional sign, as ``(q, e)``,
     its value ``q * 10**e``, without computing ``10**e``."""
-    text = "".join(
-        str(unicodedata.decimal(c)) if c.isdecimal() else _ASCII.get(c, c) for c in text
-    )
+    text = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
     mantissa, _, exp = text.partition("e")
     whole, _, part = mantissa.partition(".")
     # An exponent of more than 20 digits is read as 10**20: either is far
@@ -413,10 +408,7 @@ def _carries(m: re.Match) -> bool:
 def _bare_int(m: re.Match) -> bool:
     """Whether ``m`` is a bare integer: no point but a final one, no
     exponent, fraction or percent."""
-    return (
-        m.group(0) == m["num"]
-        and re.fullmatch(rf"{_SIGN}?\d+\.?", m["num"]) is not None
-    )
+    return m.group(0) == m["num"] and re.fullmatch(r"[+-]?\d+\.?", m["num"]) is not None
 
 
 def _unparsed(reply: str, why: str = "") -> ValueError:
@@ -447,10 +439,10 @@ def parse_score(reply: str) -> float:
        object with no such key, is refused.
     2. **Labels.** A label is ``score`` not preceded by a letter or digit
        (``final_score:`` counts; ``subscore:`` and ``score of`` do not),
-       then optional ``*``, ``_`` or backtick marks and blanks, then ``:``,
-       ``=`` or their fullwidth forms. Its value, after whitespace, is a
-       number by the grammar, optionally wrapped once in ``()``, ``[]``,
-       quotes (straight or curly) or the same run of marks on both sides
+       then optional ``*``, ``_`` or backtick marks and blanks, then ``:``
+       or ``=``. Its value, after whitespace, is a number by the grammar,
+       optionally wrapped once in ``()``, ``[]``, quotes (straight or
+       curly) or the same run of marks on both sides
        (``score: **0.8**``). A label counts only outside braces (counted
        outside backtick code and fences, an escaped ``\\{`` not counted):
        inside them (``{score: 0.6}``) it is a mention, below, and an
@@ -466,13 +458,17 @@ def parse_score(reply: str) -> float:
        as more likely a count (``"0 issues found"``).
     5. Anything else is refused.
 
-    A number is an optional sign (``+``, ``-``, U+2212), digits with an
+    Outside a JSON reply's own syntax, a fullwidth character, a minus sign
+    (U+2212), and an ideographic or Arabic comma, semicolon, percent sign or
+    decimal separator read as the ASCII character they stand for.
+
+    A number is an optional sign (``+`` or ``-``), digits with an
     optional point or a point then digits (any script's decimal digits), and
     an optional exponent (``1e-3``), then optionally ``/N``, ``%`` or ``out of
     N``, blanks allowed around each, which is divided out. It is read exactly,
     and refused, never read in part, when it runs on: when it is followed by
     characters other than whitespace and then a digit (``0,8``, ``0.5.3``, a
-    superscript), by an ``e`` and a sign or a digit, by blanks and a number
+    superscript or a fraction sign), by an ``e`` and a sign or a digit, by blanks and a number
     (``0.5 0.9``), by a range (a dash, ``to`` or ``or`` and a number, or a
     dash that ends its line), by a list (``,`` or ``;`` and a number that ends
     its line or another such pair follows), by an operator (``x``, a
@@ -518,7 +514,7 @@ def parse_score(reply: str) -> float:
         if not values:
             raise _unparsed(reply, " (its JSON object has no top-level `score`)")
         return _decide([_json_number(v, reply) for v in values], text, reply)
-    text = text.lower()
+    text = _fold(text)
     found_labels = list(_LABEL.finditer(text))
     depths = _depths(text, [m.start() for m in found_labels])
     labels = [m for m, d in zip(found_labels, depths, strict=True) if d == 0]
@@ -670,7 +666,7 @@ def _decide(stated: list[tuple[_Number, bool]], text: str, reply: str) -> float:
     """The score the numbers a reply states give: each passes the scale
     rule, and all agree, exactly or as the same float ("0.3333333333333333"
     and "1/3"); the score must lie in [0, 1]."""
-    ranges = _Ranges(text.lower().translate(_AS_BLANKS))
+    ranges = _Ranges(_fold(text).translate(_AS_BLANKS))
     for number, carries in stated:
         if not carries and ranges.holds(number):
             raise _unparsed(
@@ -789,7 +785,7 @@ def _json_number(value: Any, reply: str) -> tuple[_Number, bool]:
     if value is _TWICE:
         raise ValueError(f"judge reply states its JSON `score` twice: {reply!r}")
     if isinstance(value, str):  # a string, or a JSON number as written
-        m = _TOKEN.fullmatch(value.strip().lower())
+        m = _TOKEN.fullmatch(_fold(value.strip()))
         if m is not None:
             return _read(m, reply), _carries(m)
     raise _unparsed(

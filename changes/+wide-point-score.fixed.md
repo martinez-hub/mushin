@@ -1,0 +1,1 @@
+`llm_judge` and `parse_score` read a full-width character, and another script's comma, semicolon, percent sign or decimal separator, as the ASCII character it stands for, wherever it stands. A reply such as `score: 0.5， 0.6` or `score: 0． 9` returned its first number; it is refused, as it is in ASCII. `score: 1½`, which returned 1.0, is refused too.
