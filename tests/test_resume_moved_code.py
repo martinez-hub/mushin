@@ -184,19 +184,68 @@ def test_a_task_moved_into_a_file_that_holds_more_is_an_edit(code, first, more):
     assert changed == ["mushin_t_tasks (file), which the cell's record does not name"]
 
 
-def test_what_did_not_count_in_a_script_counts_once_it_is_imported(code):
-    """Moved with the task, it runs the cells again once: their old record
+SEEDED = "import random\n\nrandom.seed({seed})\n\n\n" + TASK.format(bias=0)
+RUN = "\n\nif __name__ == '__main__':\n    print(task(1))\n"
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "mushin_t_old",  # a program imports the script
+        "mushin_t_new",
+        "mushin_t_lib.tasks",
+        "mushin_t_lib.mushin_t_old",  # study.py's task moved to lib/study.py
+    ],
+)
+def test_what_did_not_count_in_a_script_counts_once_it_is_imported(code, module):
+    """The cells run again once, whatever the module's name: their old record
     could not tell a later edit to it."""
-    seed = "import random\n\nrandom.seed({})\n\n\n" + TASK.format(bias=0)
-    code.write("mushin_t_old.py", seed.format(0))
+    code.write("mushin_t_old.py", SEEDED.format(seed=0) + RUN)
     prior = stored(code.script("mushin_t_old.py"))
-    code.write("mushin_t_tasks.py", seed.format(0))
-    moved = code.module("mushin_t_tasks")
+    (code.root / "mushin_t_old.py").unlink()
+    file = f"{module.replace('.', '/')}.py"
+    code.write(file, SEEDED.format(seed=0))
+    moved = code.module(module)
     (changed,) = changed_project_code(prior, moved)
-    assert changed.startswith("mushin_t_tasks (file)")
-    code.write("mushin_t_tasks.py", seed.format(1))
-    now = code.module("mushin_t_tasks")
-    assert changed_project_code(stored(moved), now) == ["mushin_t_tasks (file)"]
+    assert changed.startswith(f"{module} (file)")
+    assert changed_project_code(stored(moved), code.module(module)) == []
+    code.write(file, SEEDED.format(seed=1))
+    assert changed_project_code(stored(moved), code.module(module)) == [
+        f"{module} (file)"
+    ]
+
+
+@pytest.mark.parametrize("module", ["mushin_t_old", "mushin_t_tasks"])
+def test_an_import_for_its_effect_runs_again_once_it_is_in_a_module(code, module):
+    """It counted in the script, so the two hold the same code. But the script
+    made it in the driver, and a worker process makes a module's."""
+    code.write("mushin_t_registry.py", REGISTRY)
+    code.write("mushin_t_models.py", MODELS.format(scale=2))
+    study = STUDY.format(more="import mushin_t_models")
+    code.write("mushin_t_old.py", study)
+    prior = code.script("mushin_t_old.py")
+    code.write(f"{module}.py", study)
+    moved = code.module(module)
+    assert prior["code"]["mushin_t_old (script)"] == moved["code"][f"{module} (file)"]
+    (changed,) = changed_project_code(stored(prior), moved)
+    assert changed.startswith(f"{module} (file)")
+    # From one module to another, every process that ran the one made it.
+    code.write("mushin_t_last.py", study)
+    assert changed_project_code(stored(moved), code.module("mushin_t_last")) == []
+
+
+@pytest.mark.parametrize(
+    "init, changes", [("", 0), ('"""Tasks."""\n', 0), ("import random\n", 1)]
+)
+def test_a_file_the_task_reaches_only_once_moved_is_compared(code, init, changes):
+    """Importing `pkg.tasks` runs `pkg/__init__.py` too, which is in no record
+    of the task's old file: no later edit to it would be seen."""
+    code.write("mushin_t_old.py", TASK.format(bias=0) + RUN)
+    prior = stored(code.script("mushin_t_old.py"))
+    code.write("mushin_t_pkg/__init__.py", init)
+    code.write("mushin_t_pkg/tasks.py", TASK.format(bias=0))
+    changed = changed_project_code(prior, code.module("mushin_t_pkg.tasks"))
+    assert changed == ["mushin_t_pkg (file)"][:changes]
 
 
 def test_a_task_moved_into_a_script_is_compared_as_a_script_is(code):
@@ -476,3 +525,36 @@ def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
         status = json.loads(path.read_text())
         if path.name == "mushin_cell_status.json":
             assert set(status["code_deps"]) == {"python", "code"}
+
+
+def test_a_moved_task_resumes_to_what_a_fresh_run_computes(tmp_path):
+    """In worker processes, where the models that the script registered were
+    never registered, and those that the module registers are."""
+    (tmp_path / "registry.py").write_text("MODELS = {}\n")
+    (tmp_path / "models.py").write_text("import registry\n\nregistry.MODELS['a'] = 1\n")
+    task = "import mushin\nimport registry\nimport models\n\n\n@mushin.sweep\n"
+    task += "def study(x):\n    return dict(score=x * len(registry.MODELS))\n"
+    run = "\n\nif __name__ == '__main__':\n    import sys\n\n    ds = study.run(\n"
+    run += "        x=mushin.multirun([1, 2]), working_dir=sys.argv[1], resume=True,\n"
+    run += "        launcher='joblib', launcher_config={'n_jobs': 2},\n    )\n"
+    run += "    print('SCORES', *ds.score.values)\n"
+    script = tmp_path / "study.py"
+
+    def scores(folder):
+        done = subprocess.run(
+            [sys.executable, str(script), folder],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            | {"PYTHONPATH": os.pathsep.join([str(tmp_path), *filter(None, sys.path)])},
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout.rpartition("SCORES ")[2].split()
+
+    script.write_text(task + run)
+    assert scores("out") == ["0", "0"]
+    (tmp_path / "mushin_t_lib").mkdir()
+    (tmp_path / "mushin_t_lib" / "study.py").write_text(task)
+    script.write_text("import mushin\nfrom mushin_t_lib.study import study\n" + run)
+    assert scores("out") == scores("fresh") == ["1", "2"]

@@ -6756,6 +6756,14 @@ def joined_project_records(prior, current):
     return {**current, "code": {**prior["code"], **current["code"]}}
 
 
+@functools.cache
+def _no_code() -> str:
+    """The digest of a file that holds no code (`_parsed`)."""
+    import ast
+
+    return _short_hash(_canonical_dump(ast.parse("")).encode())
+
+
 def _forms(key: str, digest: str, where) -> dict[str, str]:
     """The entries the file of root entry ``key`` gives as the driver script
     and as a module, by the keys they have. Empty when the file no longer
@@ -6772,6 +6780,17 @@ def _forms(key: str, digest: str, where) -> dict[str, str]:
     return forms if forms.get(key) == digest else {}
 
 
+def _imports_any_for_effect(where) -> bool:
+    """Whether the file of a root entry imports a project module for what the
+    import does (`_imports_for_effect`); also where that cannot be told."""
+    import ast
+
+    try:
+        return bool(_imports_for_effect(ast.parse(Path(where["file"]).read_bytes())))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return True
+
+
 def _moved_code(prior: dict, code: dict, roots) -> list[str]:
     """The entries of ``code`` that ``prior`` holds under no name they can be
     compared by, where the code that runs has moved since: an entry names its
@@ -6779,18 +6798,24 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
     records share, neither what was edited with the move nor any later edit.
 
     - The file a root (the task, ``pre_task``) is defined in, that ``prior``
-      does not name. The same file run as a script and imported gives two
-      keys and two digests, so it is compared by the other one where
-      ``prior`` has that. Under neither name it was renamed, or the root was
-      moved to it, and it is unchanged if ``prior`` holds its digest: a
-      script's as either, but a module's only as a module. An import runs the
-      whole file, so what the root does not name there counts, and the part
-      it names, the digest as a script, says nothing of the rest.
-    - Then also the files the root's file reaches: a package's files name
-      each other by relative imports, so none is edited when the package gets
-      a new name. One ``prior`` does not name is unchanged if a file that is
-      gone had its digest. With none gone it is one more file, not a renamed
-      one.
+      does not name: it was renamed, the root was moved to it, or it ran as a
+      script and is imported now, or the reverse.
+
+      A module is unchanged only if ``prior`` holds its digest. An import runs
+      the whole file, so what the root does not name there counts, and a
+      script's entry says nothing of it, be it of the same file or of one of
+      the same name (`study.py`, whose task moved to `lib/study.py`). Where the
+      digest is that of a script, which held no more than what counted, the
+      file may hold no import for its effect either: a worker process runs a
+      module's, and never ran the script's.
+
+      A script is compared with the module it was where ``prior`` has that,
+      else it is unchanged if ``prior`` holds its digest as either.
+    - Then also the files the root's file reaches, which ``prior`` does not
+      name: no later edit to them would be seen. One is unchanged if a file
+      that is gone had its digest (a package's files name each other by
+      relative imports, so none is edited when the package gets a new name),
+      or if it holds no code (an empty ``__init__.py``).
     - A ``_target_`` in the driver script (``run:Net (script)``), which the
       config names without the script's name: compared with the one of the
       same name that is gone."""
@@ -6798,25 +6823,30 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
     prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
     moved = [key for key in roots if key in code and key not in prior]
     changed: list[str] = []
-    renamed: set[str] = set()  # the digests of the roots' files, by either name
+    elsewhere = False  # whether a root's file is read as another one was
     for key in moved:
+        module = key.endswith(" (file)")
         forms = _forms(key, code[key], roots[key])
         known = [k for k in forms if k in prior]
-        if known:
-            if any(prior[k] != forms[k] for k in known):
-                changed.append(key)
-            continue
-        renamed.update(forms.values() or {code[key]})
-        same = {code[key]} if key.endswith(" (file)") else {code[key], *forms.values()}
-        if not same & set(prior.values()):
-            changed.append(f"{key}, which the cell's record does not name")
+        if module:
+            held = [k for k, digest in prior.items() if digest == code[key]]
+            same = any(k.endswith(" (file)") for k in held) or (
+                bool(held and forms) and not _imports_any_for_effect(roots[key])
+            )
+        elif known:
+            same = all(prior[k] == forms[k] for k in known)
+        else:
+            same = not {code[key], *forms.values()}.isdisjoint(prior.values())
+        elsewhere |= module or not known
+        if not same:
+            changed.append(
+                key if known else f"{key}, which the cell's record does not name"
+            )
     new = [k for k in code if k not in prior and k not in roots]
     gone = {k: digest for k, digest in prior.items() if k not in code}
-    if renamed:
-        files = {digest for digest in gone.values() if digest not in renamed}
-        changed += [
-            k for k in new if files and k.endswith(" (file)") and code[k] not in files
-        ]
+    if elsewhere:
+        held = {*gone.values(), _no_code()}
+        changed += [k for k in new if k.endswith(" (file)") and code[k] not in held]
     for k in new:
         script, colon, name = k.partition(":")
         same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]
