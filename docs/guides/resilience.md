@@ -322,9 +322,18 @@ What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
 global (`ARGS = parser.parse_args()`, `SCALE = float(os.environ["SCALE"])`) is
 therefore not seen: with `python study.py --lr 0.5`, a resume reuses the cells
-that `--lr 0.1` computed, with no warning. Pass such a value to `run(...)` as an
-argument of the task, `lr=args.lr`: it is then part of each cell's config, which
-is compared, and of its record.
+that `--lr 0.1` computed. Pass such a value to `run(...)` as an argument of the
+task, `lr=args.lr`: it is then part of each cell's config, which is compared, and
+of its record. A run that resumes or uses `cache_dir=` warns about the options it
+can tell the task reads, with the line that parses them: an `argparse` parse,
+`sys.argv`, `OmegaConf.from_cli()` and a few parsers like them, in the script or
+in a module of the project, that the task's code names, directly or through the
+functions and globals it uses (`CFG["lr"] = args.lr` puts one in `CFG`). It
+reads the source for that, so no warning does not mean that there is none: it
+does not see one reached another way (`getattr`, a registry, an argument of a
+function that sets a global, a program that sets `config.lr` for a task in
+another file), another library's parser, one in a notebook, or an environment
+variable.
 
 The config's fingerprint tells apart values that read alike as text: an
 int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from
