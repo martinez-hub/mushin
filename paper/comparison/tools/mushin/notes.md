@@ -1,4 +1,4 @@
-# mushin 0.23.3, Python 3.13
+# mushin 0.23.4, Python 3.13
 
 `DOC` is <https://martinez-hub.github.io/mushin>. No telemetry. Nothing in `sweep.py` is
 written by hand. `resume=True` is an option that it turns on: without it every cell is
