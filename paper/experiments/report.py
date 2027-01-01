@@ -422,6 +422,16 @@ def problems() -> list[str]:
     listed = re.search(r"^CLAIMS = \[(.*?)^\]", claims, re.M | re.S).group(1)
     if len(load("claims")["held"]) != len(re.findall(r"\w+(?=[,)])", listed)):
         found.append("not every claim of tutorial/claims.py has held; run it")
+    for tool in compared():
+        file = PAPER / "comparison" / "tools" / tool["id"] / "requirements.txt"
+        pins = re.findall(
+            r"^([\w.-]+)(?:\[.*?\])?==(\S+)", file.read_text(encoding="utf-8"), re.M
+        )
+        found += [
+            f"{tool['id']} pins {name} {pin}, measured with {tool['versions'][name]}"
+            for name, pin in pins
+            if tool["versions"].get(name, pin) != pin
+        ]
     environments = {json.dumps(load(n)["environment"]) for n in MEASURED}
     if len(environments) != 1:
         found.append("the results come from several environments; measure again")

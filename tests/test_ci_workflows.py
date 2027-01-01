@@ -1982,6 +1982,20 @@ def test_dependabot_moves_only_the_lock_of_the_python_dependencies():
     assert uv.get("versioning-strategy") == "lockfile-only"
 
 
+def test_dependabot_leaves_the_versions_the_report_measured():
+    """#650, a security update, moved a version that the technical report's
+    comparison was measured with, to one its script fails on. Only `ignore`
+    stops those: `open-pull-requests-limit` does not count them."""
+    config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text("utf-8"))
+    (pip,) = [u for u in config["updates"] if u["package-ecosystem"] == "pip"]
+    assert pip["ignore"] == [{"dependency-name": "*"}]
+    covered = {
+        folder for glob in pip["directories"] for folder in ROOT.glob(glob.lstrip("/"))
+    }
+    pinned = {file.parent for file in (ROOT / "paper").rglob("requirements*.txt")}
+    assert pinned and pinned <= covered
+
+
 def test_a_dependabot_pr_is_known_by_its_author():
     """`github.actor` names whoever started a run, not who opened the PR. When
     a person brought main into Dependabot's #551 ("Update branch"), the
