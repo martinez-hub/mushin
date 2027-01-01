@@ -248,8 +248,10 @@ that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
 does (`import my_models`, which registers the models). A
 renamed file, or one run as a script and later imported, is still compared:
-unchanged, its cells are reused; edited, they run again, as they do once the
-task has moved to another file, a notebook to a module included. (`cache_dir=`
+unchanged, its cells are reused; edited, they run again. The same goes for a
+task that moved to another file: its cells are reused if the new file holds the
+code that counted in the old one and nothing more, and run again once if it
+holds anything else, or if the task came from a notebook. (`cache_dir=`
 keys on the files' names too, so there a renamed file's cells are computed
 again.) The task
 function's own source is compared as text, so a comment inside its body is an

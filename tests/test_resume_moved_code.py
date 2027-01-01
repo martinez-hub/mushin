@@ -151,6 +151,17 @@ def test_a_task_moved_to_another_file_is_an_edit(code):
     assert changed.startswith("mushin_t_tasks (file)")
 
 
+def test_a_task_moved_alone_out_of_its_script_is_no_edit(code):
+    """The run block and what only it reads stay behind: they never counted, so
+    the module holds what the script's record has."""
+    rest = "import json\n\n\n" + TASK.format(bias=0)
+    block = "\n\nif __name__ == '__main__':\n    print(json.dumps(task(1)))\n"
+    code.write("mushin_t_old.py", rest + block)
+    prior = stored(code.script("mushin_t_old.py"))
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    assert changed_project_code(prior, code.module("mushin_t_tasks")) == []
+
+
 def test_a_renamed_package_is_compared_file_by_file(code):
     """Its files import each other by relative names, so none of them changes
     with the package's name."""

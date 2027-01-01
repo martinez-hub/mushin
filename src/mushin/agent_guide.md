@@ -202,7 +202,7 @@ rules:
   names (it registers the models, say), not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
   an edit. Renaming the file is not one either; moving the task to another
-  file re-runs the cells. In a notebook, the functions and classes its cells define that
+  file is, unless that file holds the same code. In a notebook, the functions and classes its cells define that
   the task reaches by name, or that an annotation of that code names (a
   string one too; not through a type alias such as `Opt = Optional[Helper]`),
   count, by their definitions, as the kernel holds
