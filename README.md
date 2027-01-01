@@ -123,7 +123,7 @@ The DOI always resolves to the latest release.
   author  = {Martínez-Martínez, Josué},
   title   = {mushin: boilerplate-free, reproducible machine-learning experiment sweeps},
   year    = {2027},
-  version = {0.23.3},
+  version = {0.23.4},
   doi     = {10.5281/zenodo.21436444},
   url     = {https://github.com/martinez-hub/mushin}
 }

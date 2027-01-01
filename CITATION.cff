@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/martinez-hub/mushin"
 url: "https://martinez-hub.github.io/mushin/"
 license: MIT
-version: "0.23.3"
+version: "0.23.4"
 date-released: "2027-01-01"
 # Concept DOI — always resolves to the latest archived release.
 doi: "10.5281/zenodo.21436444"
