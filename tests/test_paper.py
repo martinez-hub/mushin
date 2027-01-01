@@ -1,7 +1,10 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""The paper quotes the numbers its experiments measured (paper/README.md)."""
+"""The report quotes what its scripts measured and printed (paper/README.md)."""
 
+import json
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -20,9 +23,60 @@ def test_the_paper_quotes_its_results_and_cites_its_references():
     assert done.returncode == 0, done.stderr
 
 
-def test_the_listing_the_paper_prints_is_there_to_print():
+def test_every_listing_is_a_file_with_the_lines_it_asks_for():
     # listings prints nothing, without an error, when a marker is missing.
-    source = (PAPER / "experiments" / "digits.py").read_text(encoding="utf-8")
-    start, end = source.index("# [listing]\n"), source.index("    # [end]\n")
-    assert "compare_methods(ds" in source[start:end]
-    assert r"{\#\ [listing]-\#\ [end]}" in (PAPER / "mushin.tex").read_text("utf-8")
+    tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
+    listings = re.findall(r"\\lstinputlisting(?:\[(.*?)\])?\{([^}]*)\}", tex)
+    assert len(listings) >= 5
+    for options, file in listings:
+        source = (PAPER / file).read_text(encoding="utf-8")
+        for marker in re.findall(r"\\#\\ \[(\w+)\]", options):
+            assert f"# [{marker}]\n" in source, (file, marker)
+
+
+def test_another_run_of_the_comparison_must_have_found_the_same(tmp_path):
+    # The README tells the reader to check a second run with this.
+    def against(results):
+        report = PAPER / "experiments" / "report.py"
+        return subprocess.run(
+            [sys.executable, str(report), "--against", str(results)],
+            capture_output=True,
+            text=True,
+        )
+
+    again = shutil.copytree(PAPER / "results" / "comparison", tmp_path / "again")
+    assert against(again).returncode == 0
+
+    # A fact that no column of the table shows.
+    file = again / "xyzpy.json"
+    results = json.loads(file.read_text(encoding="utf-8"))
+    results["probes"]["edited_body"]["cells computed"] = 1
+    file.write_text(json.dumps(results), encoding="utf-8")
+    done = against(again)
+    assert done.returncode == 1
+    assert done.stderr == "xyzpy: edited_body: cells computed: 0, there: 1\n"
+
+
+def test_the_scripts_of_the_comparison_are_laid_out_alike():
+    # The report counts their lines: a trailing comma must not add any.
+    done = subprocess.run(
+        [
+            *(sys.executable, "-m", "ruff", "format", "--isolated", "--diff"),
+            *("--config", "format.skip-magic-trailing-comma=true"),
+            *map(str, (PAPER / "comparison" / "tools").rglob("*.py")),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_the_archive_for_arxiv_holds_the_files_the_report_reads_and_no_other():
+    tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
+    read = re.findall(r"\\(?:input|lstinputlisting(?:\[.*?\])?)\{([^}]*)\}", tex)
+    read += re.findall(r"\\includegraphics(?:\[.*?\])?\{([^}]*)\}", tex)
+    script = (PAPER / "make_arxiv.sh").read_text(encoding="utf-8")
+    packed = re.search(r"-cf - \\\n(.*?) \|\n", script, re.S).group(1)
+    # Of the rest, latexmk makes the .bbl from paper.bib.
+    rest = {"mushin.tex", "mushin.bbl", "paper.bib"}
+    assert set(packed.replace("\\\n", " ").split()) - rest == set(read)

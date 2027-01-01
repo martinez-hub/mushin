@@ -1,0 +1,14 @@
+{
+  "name": "Hydra",
+  "packages": ["hydra-core", "hydra-joblib-launcher", "omegaconf", "pandas", "xarray"],
+  "glue": ["sweep.py", "config.yaml"],
+  "run": ["python", "sweep.py", "--multirun"],
+  "parallel": {
+    "run": ["python", "sweep.py", "--multirun", "hydra/launcher=joblib", "hydra.launcher.n_jobs=2"]
+  },
+  "extend": {"file": "config.yaml", "old": "0,1,2", "new": "0,1,2,3"},
+  "by_hand": ["reuse", "dataset"],
+  "records_commit": false,
+  "slurm": "plugin",
+  "slurm source": "https://hydra.cc/docs/1.3/plugins/submitit_launcher/"
+}

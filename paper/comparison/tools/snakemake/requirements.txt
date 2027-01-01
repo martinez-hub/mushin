@@ -1,0 +1,4 @@
+snakemake==9.27.2
+scikit-learn==1.10.0
+pandas==3.1.2
+xarray==2026.12.0

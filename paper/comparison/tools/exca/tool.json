@@ -1,0 +1,17 @@
+{
+  "name": "exca",
+  "packages": ["exca", "submitit", "pydantic", "joblib", "pandas", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "    with Cell().infra.job_array() as cells:\n        for m, n, s in product([\"logistic\", \"forest\"], [100, 400], [0, 1, 2]):\n            cells.append(Cell(method=m, n_train=n, seed=s))\n",
+    "new": "    from joblib import Parallel, delayed\n\n    cells = [\n        Cell(method=m, n_train=n, seed=s)\n        for m, n, s in product([\"logistic\", \"forest\"], [100, 400], [0, 1, 2])\n    ]\n    Parallel(n_jobs=2)(delayed(cell.infra.job)() for cell in cells)\n"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["dataset"],
+  "records_commit": "option",
+  "commit note": "workdir={\"log_commit\": True}, with a cluster set",
+  "slurm": "yes",
+  "slurm source": "https://facebookresearch.github.io/exca/infra/introduction.html"
+}

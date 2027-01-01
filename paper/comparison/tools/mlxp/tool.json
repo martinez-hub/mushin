@@ -1,0 +1,15 @@
+{
+  "name": "MLXP",
+  "packages": ["MLXP", "hydra-core", "hydra-joblib-launcher", "omegaconf", "pandas", "xarray"],
+  "glue": ["sweep.py", "configs/config.yaml"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "run": ["python", "sweep.py", "hydra/launcher=joblib", "hydra.launcher.n_jobs=2"]
+  },
+  "extend": {"file": "configs/config.yaml", "old": "0,1,2", "new": "0,1,2,3"},
+  "by_hand": ["reuse", "dataset"],
+  "records_commit": "option",
+  "commit note": "use_version_manager: true",
+  "slurm": "yes",
+  "slurm source": "https://inria-thoth.github.io/mlxp/pages/master/getting_started.html"
+}

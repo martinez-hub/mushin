@@ -1,0 +1,98 @@
+{
+  "changes": {
+    "unused": "a function that nothing calls is added to the module",
+    "undone": "the edit of a constant is undone, after a run with it",
+    "setting": "the script sets the constant to another value, after importing the module",
+    "by_importlib": "the function loads the module with importlib, and the constant is edited"
+  },
+  "tools": {
+    "mushin": {
+      "unused": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      },
+      "undone": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      },
+      "setting": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": false
+      },
+      "by_importlib": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": false
+      }
+    },
+    "checkpointer": {
+      "unused": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "undone": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "setting": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      },
+      "by_importlib": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": false
+      }
+    },
+    "mandala": {
+      "unused": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "undone": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "setting": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      },
+      "by_importlib": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      }
+    },
+    "krum": {
+      "unused": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "undone": {
+        "exited 0": true,
+        "cells computed": 0,
+        "dataset right": true
+      },
+      "setting": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      },
+      "by_importlib": {
+        "exited 0": true,
+        "cells computed": 12,
+        "dataset right": true
+      }
+    }
+  }
+}

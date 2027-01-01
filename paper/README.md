@@ -1,35 +1,56 @@
-# The mushin paper
+# The mushin technical report
 
-`mushin.tex` is the paper about `mushin`, written for
+`mushin.tex` is the report about `mushin`, written for
 [arXiv](https://arxiv.org/), and `paper.bib` its references.
 
-No measured number is typed into the paper. The scripts in `experiments/`
-measure and save to `results/`; `experiments/report.py` writes `numbers.tex`
-and `experiments/figures.py` draws `figures/` from what they saved. CI fails
-when `numbers.tex` and `results/` disagree.
+No measured number and no program output is typed into it:
+
+| Folder | What it holds | What it gives |
+| --- | --- | --- |
+| `tutorial/` | the study of Section 3, `session.py`, which runs it as described, and `claims.py`, which checks the section's other statements | `results/tutorial.json`, the outputs shown (`results/tutorial/`) and `results/claims.json` |
+| `comparison/` | the study of Section 5 in each tool, `probes.py`, which puts them all through the same tests, and `more_edits.py`, which makes four more changes for four of them | `results/comparison/`, `results/more_edits.json` |
+| `experiments/` | the measurements of Section 6 | `results/overhead.json`, `crash.json`, `edits.json` |
+
+`experiments/report.py` writes `numbers.tex` from `results/`. CI fails when the
+two disagree, when the results come from different versions, or when a claim of
+the text that rests on them no longer holds.
 
 ## Measure again
 
-In a fresh environment, with the release the paper is about:
+In a clone of this repository and a fresh environment, with the release the
+report is about and the versions it was measured with. Without Hydra's, pip may
+take a pre-release, which `hydra-joblib-launcher` allows.
 
 ```bash
-python -m venv /tmp/paper && . /tmp/paper/bin/activate
-pip install "mushin-py[eval,viz]==0.23.1" scikit-learn hydra-joblib-launcher
+python3.13 -m venv /tmp/paper && . /tmp/paper/bin/activate
+pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
+pip install "mushin-py[eval,slurm]==0.23.2" hydra-core==1.3.8 omegaconf==2.3.1 \
+    hydra-joblib-launcher numpy==2.6.0 scipy==1.18.1 xarray==2026.12.0 scikit-learn==1.10.0 \
+    psutil ipython pipefunc==0.94.0 "xyzpy[plotting]==1.3.5" h5netcdf
 
 cd paper/experiments
-python overhead.py               # 20 min; run it alone on an idle machine
+python overhead.py               # 16 min; run it alone on an idle machine
 python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
-python calibration.py            # 10 min on 4 cores
-python digits.py /tmp/digits     # 1 min
-python model.py tla2tools.jar    # 2 min; Java 11+, see specs/launch-protocol/
+python ../tutorial/session.py    # 4 min; needs an idle SLURM on this machine
+python ../tutorial/claims.py     # 3 min; the same
+export ENVS=/tmp/envs            # an environment for each tool goes here
+../comparison/run_all.sh         # 45 min; needs uv
+python ../comparison/more_edits.py   # 3 min
 
 python report.py
-python figures.py
 ```
 
-Every result file names the versions it was measured with. The timings and the
-crash experiment vary from run to run; the others are seeded.
+As root, `tests/slurm_cluster/start.sh` starts a SLURM for this; it overwrites
+`/etc/slurm`, and its first lines name the packages it needs. Every result file names the versions it was measured with. The timings and the
+crash experiment vary from run to run. The others find the same again: `git diff`
+then shows only dates, run ids, commits and generated file names. For the
+comparison, run it once more on the same computer and compare the two:
+
+```bash
+RESULTS=/tmp/again ../comparison/run_all.sh
+python report.py --against /tmp/again
+```
 
 ## Build it
 

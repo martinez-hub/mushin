@@ -5,7 +5,7 @@
   "machine": "x86_64",
   "cpus": 4,
   "packages": {
-   "mushin-py": "0.23.1",
+   "mushin-py": "0.23.2",
    "hydra-core": "1.3.8",
    "numpy": "2.6.0",
    "scipy": "1.18.1",
@@ -107,6 +107,12 @@
   },
   {
    "change": "a data file the task reads",
+   "ran": 0,
+   "needed": 6,
+   "right": false
+  },
+  {
+   "change": "a setting the driver script changes in place",
    "ran": 0,
    "needed": 6,
    "right": false

@@ -1,93 +1,66 @@
 % Written by experiments/report.py from results/*.json. Do not edit.
-\newcommand{\MushinVersion}{0.23.1}
+\newcommand{\MushinVersion}{0.23.2}
 \newcommand{\PythonVersion}{3.13.18}
 \newcommand{\HydraVersion}{1.3.8}
-\newcommand{\ScipyVersion}{1.18.1}
 \newcommand{\Cpus}{four}
-\newcommand{\OverheadRepeats}{5}
-\newcommand{\OverheadRows}{10 & 109 & 162 & 129 \\
-50 & 101 & 122 & 122 \\
-200 & 100 & 113 & 118 \\
-500 & 103 & 110 & 122 \\}
+\newcommand{\TutorialCells}{120}
+\newcommand{\TutorialJobs}{four}
+\newcommand{\TutorialRows}{None: it had been killed & 80 \\
+None: it was complete & 0 \\
+Added two seeds: \code{range(12)} for \code{range(10)} & 24 \\
+Edited one classifier in \code{models.py} & 144 \\}
+\newcommand{\ComparedTools}{24}
+\newcommand{\MushinLines}{13}
+\newcommand{\PlainLines}{15}
+\newcommand{\FewestLines}{8}
+\newcommand{\MostLines}{34}
+\newcommand{\ReusingTools}{18}
+\newcommand{\StaleTools}{12}
+\newcommand{\ShorterTools}{eight}
+\newcommand{\PipefuncLines}{8}
+\newcommand{\JoblibLines}{9}
+\newcommand{\ComparisonRows}{\mushin{} & 13 & \yes{} & \yes{} & \yes{} & \yes{} & \yes{} & plugin \\
+pipefunc & 8 & \yes{} & \yes{} & function & \yes{} & \no{} & plugin \\
+joblib & 9 & \yes{} & \no{} & function & \byhand{} & \no{} & \no{} \\
+SweepExp & 10 & \yes{}$^{*}$ & \yes{} & \no{} & \yes{} & \no{} & \no{} \\
+checkpointer & 10 & \yes{} & \notasked{} & \yes{} & \byhand{} & \no{} & \no{} \\
+Krum & 11 & \yes{} & \no{} & \yes{} & \byhand{} & \yes{} & \no{} \\
+bencher & 12 & \yes{} & \yes{} & \no{} & \yes{} & option & \no{} \\
+mandala & 12 & \yes{} & \notasked{} & \yes{}$^{\dagger}$ & \byhand{} & \no{} & \no{} \\
+xyzpy & 12 & \yes{} & \yes{} & \no{} & \yes{} & \no{} & \yes{} \\
+plain Python & 15 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \no{} & \no{} \\
+redun & 16 & \yes{} & \yes{} & listed & \byhand{} & \yes{} & \no{} \\
+signac + signac-flow & 16 & \yes{} & \no{} & \no{} & \byhand{} & option & \yes{} \\
+xsweep & 16 & \yes{}$^{*}$ & \yes{} & \no{} & \yes{} & \no{} & \no{} \\
+Snakemake & 19 & \yes{} & \yes{} & listed & \byhand{} & \no{} & plugin \\
+machinable & 19 & \yes{} & \notasked{} & \no{} & \byhand{} & option & plugin \\
+Experimaestro & 20 & \yes{} & \yes{} & \no{} & \byhand{} & \yes{} & \yes{} \\
+exca & 20 & \yes{} & \yes{} & \no{} & \byhand{} & option & \yes{} \\
+MLXP & 21 & \byhand{} & \yes{} & \notasked{} & \byhand{} & option & \yes{} \\
+MLflow Tracking & 21 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \yes{} & \no{} \\
+Sacred & 23 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \yes{} & \no{} \\
+Hydra & 24 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & plugin \\
+DVC & 25 & \yes{} & \yes{} & listed & \byhand{} & \yes{} & \no{} \\
+Optuna & 26 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & \no{} \\
+Ray Tune & 26 & \yes{}$^{*}$ & \yes{} & \no{} & \byhand{} & \no{} & \no{} \\
+hydra-zen & 27 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & plugin \\
+benchopt & 34 & \yes{} & \yes{} & own files & \byhand{} & \no{} & plugin \\}
+\newcommand{\OverheadRepeats}{five}
 \newcommand{\OverheadCells}{500}
-\newcommand{\OverheadHydra}{103}
-\newcommand{\OverheadMushin}{110}
-\newcommand{\OverheadResume}{122}
-\newcommand{\OverheadFirstCells}{10}
-\newcommand{\OverheadFirstExtra}{53}
-\newcommand{\OverheadMinuteCell}{0.18}
+\newcommand{\OverheadHydra}{73}
+\newcommand{\OverheadMushin}{82}
+\newcommand{\OverheadResume}{82}
+\newcommand{\OverheadJoblib}{0.1}
+\newcommand{\OverheadPipefunc}{1.1}
+\newcommand{\OverheadXyzpy}{0.2}
+\newcommand{\OverheadMinuteCell}{0.1}
 \newcommand{\CrashCells}{30}
 \newcommand{\CrashTrials}{200}
 \newcommand{\CrashKills}{740}
-\newcommand{\CrashMidway}{662}
-\newcommand{\CrashInterrupted}{285}
 \newcommand{\CrashDamaged}{563}
-\newcommand{\CrashEqual}{200}
-\newcommand{\CrashKept}{15{,}505}
-\newcommand{\CrashRerun}{none}
-\newcommand{\EditCells}{six}
-\newcommand{\EditRows}{Nothing & 0 & 0 \\
-A comment in an imported module & 0 & 0 \\
-A docstring in an imported module & 0 & 0 \\
-The formatting of an imported module & 0 & 0 \\
-A print call in the driver script & 0 & 0 \\
-A module nothing imports & 0 & 0 \\
-A comment inside the task function & 0 & 6 \\
-A function of an imported module that the task never calls & 0 & 6 \\
-A seed added to the grid & 2 & 2 \\
-A learning rate put first in the grid & 3 & 3 \\
-A seed added to the grid and to a table the task reads & 2 & 8 \\
-The task function & 6 & 6 \\
-A function in an imported module & 6 & 6 \\
-A constant two imports away & 6 & 6 \\
-A module loaded with \code{importlib} & 6 & 0 \\
-A data file the task reads & 6 & 0 \\}
-\newcommand{\ModelDesigns}{six}
-\newcommand{\ModelBugs}{eight}
-\newcommand{\ModelGaps}{three}
-\newcommand{\ModelConfigurations}{17}
-\newcommand{\ModelMostStates}{254{,}574}
-\newcommand{\ModelRows}{\texttt{design} & 6{,}525 \\
-\texttt{design-packed} & 2{,}778 \\
-\texttt{design-batches} & 4{,}942 \\
-\texttt{design-nfs} & 6{,}525 \\
-\texttt{design-slurm} & 254{,}574 \\
-\texttt{design-slurm-packed} & 21{,}741 \\}
-\newcommand{\CalibrationReplicates}{10{,}000}
-\newcommand{\CalibrationRows}{normal & 3 & 3.4 & 5.2 & 0.0 & 0.0 \\
-normal & 5 & 4.3 & 4.7 & 0.0 & 3.0 \\
-normal & 6 & 4.4 & 5.3 & 3.0 & 4.1 \\
-normal & 8 & 4.6 & 4.7 & 3.9 & 4.9 \\
-normal & 10 & 4.5 & 5.0 & 5.0 & 4.1 \\
-accuracy of 100 items & 3 & 3.4 & 4.7 & 0.0 & 0.0 \\
-accuracy of 100 items & 5 & 4.4 & 4.8 & 0.0 & 3.2 \\
-accuracy of 100 items & 6 & 4.4 & 4.9 & 1.7 & 4.0 \\
-accuracy of 100 items & 8 & 5.0 & 5.1 & 3.9 & 4.5 \\
-accuracy of 100 items & 10 & 4.9 & 4.8 & 4.1 & 4.7 \\}
-\newcommand{\TieLargestGap}{0.6}
-\newcommand{\CalibrationMost}{5.3}
-\newcommand{\CalibrationMostSe}{0.2}
-\newcommand{\FamilyMethods}{six}
-\newcommand{\FamilyPairs}{15}
-\newcommand{\FamilyNone}{39.5}
-\newcommand{\FamilyHolm}{2.8}
-\newcommand{\FamilyReplicates}{10{,}000}
-\newcommand{\PowerWelchFive}{76.3}
-\newcommand{\PowerWilcoxonFive}{0.0}
-\newcommand{\PowerWelchSix}{86.6}
-\newcommand{\PowerWilcoxonSix}{61.5}
-\newcommand{\PowerWelchTen}{98.8}
-\newcommand{\PowerWilcoxonTen}{97.0}
-\newcommand{\ItemSeeds}{five}
-\newcommand{\ItemCount}{100}
-\newcommand{\ItemReplicates}{10{,}000}
-\newcommand{\ItemBySeedLow}{88.4}
-\newcommand{\ItemBySeedMiddle}{67.2}
-\newcommand{\ItemBySeedHigh}{23.8}
-\newcommand{\ItemByItemLeast}{5.5}
-\newcommand{\ItemByItemMost}{5.7}
-\newcommand{\DigitsRows}{logistic & forest & $+0.0004$ & $+0.05$ & 0.75 & 0.75 & no \\
-logistic & svm & $-0.0198$ & $-3.22$ & 0.0020 & 0.0059 & yes \\
-forest & svm & $-0.0202$ & $-3.50$ & 0.0020 & 0.0059 & yes \\}
-\newcommand{\DigitsCells}{120}
-\newcommand{\DigitsSeeds}{10}
+\newcommand{\CrashReused}{37}
+\newcommand{\EditKinds}{16}
+\newcommand{\EditStaleCap}{Six}
+\newcommand{\EditNoticed}{three}
+\newcommand{\EditNeedless}{three}
+\newcommand{\EditOther}{ten}

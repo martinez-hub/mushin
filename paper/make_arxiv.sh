@@ -13,8 +13,12 @@ python3 experiments/report.py --check
 latexmk -pdf -interaction=nonstopmode -halt-on-error mushin.tex
 # mtime, owner and order fixed, so the same source gives the same archive.
 tar --sort=name --mtime=2026-01-01 --owner=0 --group=0 --numeric-owner -cf - \
-  mushin.tex mushin.bbl numbers.tex paper.bib experiments/digits.py \
-  figures/calibration.pdf figures/digits.pdf | gzip -n > "$out/mushin-arxiv.tar.gz"
+  mushin.tex mushin.bbl numbers.tex paper.bib figures/architecture.tex \
+  tutorial/digits.py tutorial/analyze.py tutorial/cluster.py \
+  results/tutorial/dataset.txt results/tutorial/killed.txt \
+  results/tutorial/means.txt results/tutorial/compare.txt \
+  results/tutorial/record.txt |
+  gzip -n > "$out/mushin-arxiv.tar.gz"
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
 tar -xzf "$out/mushin-arxiv.tar.gz" -C "$check"

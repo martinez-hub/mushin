@@ -1,0 +1,45 @@
+% Figure: from a function to a table (input by mushin.tex).
+\definecolor{you}{HTML}{CFE4FA}\definecolor{hyd}{HTML}{FFFFFF}
+\definecolor{mus}{HTML}{F5B971}\definecolor{dsk}{HTML}{EDEDED}
+\begin{tikzpicture}[
+  font=\footnotesize, >={Latex[length=1.8mm]}, line width=.5pt,
+  b/.style={draw=black!60, rounded corners=2pt, align=center, minimum height=13mm,
+            text width=31mm, inner sep=2.5pt, execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000\relax}},
+  you/.style={b, fill=you}, hyd/.style={b, fill=hyd}, mus/.style={b, fill=mus},
+  l/.style={font=\scriptsize, inner sep=1.5pt, align=center}]
+% row 1: the process that calls run()
+\node[you] (script) at (0,0) {\textbf{Your function}\\and a grid of values};
+\node[mus] (run) at (4.33,0) {\textbf{\texttt{run()}}\\checks the call, locks the folder, finds earlier results};
+\node[hyd] (hydra) at (8.66,0) {\textbf{Hydra}\\one configuration\\and folder per cell};
+\node[hyd] (launch) at (12.89,0) {\textbf{Launcher}\\this process, local workers or SLURM};
+% row 2: one per cell
+\node[mus] (check) at (12.89,-3.1) {\textbf{Finished before?}\\same config and code, result intact};
+\node[you] (task) at (8.66,-3.1) {\textbf{Your function}\\returns a dictionary of metrics};
+\node[mus] (rec) at (4.33,-3.1) {\textbf{Record}\\result, status, code and config\\fingerprints, origin};
+\node[mus] (ds) at (0,-3.1) {\textbf{\texttt{xarray.Dataset}}\\one dimension per swept parameter};
+% row 3: disk
+\node[mus] (cmp) at (0,-6.0) {\textbf{\texttt{compare\_methods}}\\one row per pair of methods};
+\node[b, fill=dsk, text width=116mm, double, double distance=.8pt] (dir) at (8.61,-6.0)
+  {\textbf{Sweep folder}: one folder of small text files per cell,\\
+   read by \texttt{show}, \texttt{best} and \texttt{diff} without your code};
+\draw[->] (script) -- (run);
+\draw[->] (run) -- (hydra);
+\draw[->] (hydra) -- (launch);
+\draw[->] (launch) -- node[l,right,pos=.3]{each cell} (check);
+\draw[->] (check) -- node[l,above]{no} (task);
+\draw[->] (task) -- (rec);
+\draw[->] (rec) -- (ds);
+\draw[->] (ds) -- (cmp);
+\draw[->] (rec) -- node[l,right,pos=.75]{write} (rec |- dir.north);
+\draw[->,dashed] (check |- dir.north) -- node[l,right,pos=.2]{earlier records} (check);
+\draw[->] ([xshift=-10mm]check.north) -- ++(0,4mm) -| node[l,above,pos=.25]{yes: reuse the result} (rec.north);
+\begin{scope}[on background layer]
+\node[draw=black!35, dashed, rounded corners=3pt, fit=(check)(task)(rec), inner xsep=1.2mm, inner ysep=7.5mm,
+  label={[l,anchor=south east,xshift=-1mm]south east:}] (cell) {};
+\end{scope}
+\node[l,anchor=south] at (cell.south -| task) {\emph{each cell writes its own files}};
+% legend
+\foreach \c/\t/\x in {you/yours/0, hyd/Hydra/1.6, mus/mushin/3.2}{
+  \node[draw=black!60,fill=\c,minimum width=4mm,minimum height=2.6mm,inner sep=0,anchor=west] at (\x-1.6,1.15) {};
+  \node[l,anchor=west] at (\x-1.15,1.15) {\t};}
+\end{tikzpicture}

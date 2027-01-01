@@ -1,0 +1,5 @@
+machinable==5.2.0
+pandas==3.1.2
+pydantic==2.14.4
+scikit-learn==1.10.0
+xarray==2026.12.0

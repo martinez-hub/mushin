@@ -1,0 +1,16 @@
+{
+  "name": "plain Python",
+  "packages": ["pandas", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "    scores = [cell(*values) for values in index]\n",
+    "new": "    from multiprocessing import Pool\n    scores = Pool(2).starmap(cell, index)\n"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["reuse", "loop", "dataset"],
+  "records_commit": false,
+  "slurm": "no",
+  "slurm source": null
+}
