@@ -9,12 +9,15 @@ case after case; now a cell runs once more wherever its code has moved. And a
 project module that a script imports only for what the import does (it registers
 the models) was compared by nothing."""
 
+import functools
 import importlib
 import json
 import os
+import pickle
 import random
 import subprocess
 import sys
+import textwrap
 import types
 from pathlib import Path
 
@@ -501,10 +504,208 @@ def test_a_root_that_comes_or_goes_is_an_edit(code):
     )
     assert changed(with_pre, with_pre) == []
     name = "mushin_t_prep (file)"
-    assert changed(task, with_pre) == [f"{name}, which the cell's record does not name"]
+    unnamed = f"{name}, which the cell's record does not name"
+    assert changed_project_code(stored(task), with_pre) == [f"pre_task: {unnamed}"]
+    assert changed_project_code(stored(task, older=True), with_pre) == [unnamed]
     assert changed_project_code(stored(with_pre), task) == [
-        f"{name}, no longer where the run's functions are"
+        f"pre_task: {name}, no longer where the run's functions are"
     ]
+
+
+def record_of(task, pre_task=None):
+    """As a run takes it in its driver."""
+    return project_fingerprints(
+        task, pre_task, scripts=driver_script_entries((task, pre_task))
+    )
+
+
+def test_a_pre_task_replaced_by_one_of_the_same_file_is_an_edit(code):
+    """Both are in the file's digest, so the entries are the same."""
+    code.write(
+        "mushin_t_tasks.py",
+        TASK.format(bias=0)
+        + "\n\ndef two(a):\n    pass\n\n\ndef three(a):\n    pass\n",
+    )
+    code.forget()
+    tasks = importlib.import_module("mushin_t_tasks")
+    two, three = record_of(tasks.task, tasks.two), record_of(tasks.task, tasks.three)
+    none = record_of(tasks.task)
+    assert changed_project_code(stored(two), record_of(tasks.task, tasks.two)) == []
+    where = "in mushin_t_tasks (file)"
+    assert changed_project_code(stored(two), three) == [
+        f"pre_task: two {where}, now three {where}"
+    ]
+    assert changed_project_code(stored(two), none) == [
+        "pre_task: mushin_t_tasks (file), no longer where the run's functions are"
+    ]
+
+
+def test_functions_that_traded_files_are_an_edit(code):
+    """Two files with one text but for a constant: each entry is still there."""
+    both = TASK + "\n\ndef seed(a):\n    pass\n"
+    code.write("mushin_t_one.py", both.format(bias=0))
+    code.write("mushin_t_two.py", both.format(bias=1))
+    code.forget()
+    one, two = (importlib.import_module(f"mushin_t_{n}") for n in ("one", "two"))
+    prior = stored(record_of(one.task, two.seed))
+    assert changed_project_code(prior, record_of(one.task, two.seed)) == []
+    now = record_of(two.task, one.seed)
+    assert now["code"] == prior["code"]
+    assert changed_project_code(prior, now) == [
+        "mushin_t_one (file), now mushin_t_two (file)",
+        "pre_task: mushin_t_two (file), now mushin_t_one (file)",
+    ]
+
+
+def test_the_order_that_a_partial_s_arguments_are_written_in_is_no_move(code):
+    """What a partial binds is compared with the task's code, argument by
+    argument; its places are those of the same functions in any order."""
+    code.write("mushin_t_one.py", TASK.format(bias=0))
+    code.write("mushin_t_two.py", TASK.format(bias=1))
+    code.write("mushin_t_tasks.py", "def task(a, f, g, h):\n    return dict(v=f(a))\n")
+    code.forget()
+    one, two, tasks = (
+        importlib.import_module(f"mushin_t_{n}") for n in ("one", "two", "tasks")
+    )
+    kinds = ({two.helper, one.helper}, {one.helper, two.helper})
+    prior, now = (
+        record_of(functools.partial(tasks.task, **dict(items)))
+        for items in (
+            [("f", one.task), ("g", two.task), ("h", kinds[0])],
+            [("h", kinds[1]), ("g", two.task), ("f", one.task)],
+        )
+    )
+    assert [entry for entry, *_ in prior["places"]["task"]] == [
+        "mushin_t_tasks (file)",
+        *["mushin_t_one (file)"] * 2,
+        *["mushin_t_two (file)"] * 2,
+    ]
+    assert changed_project_code(stored(prior), now) == []
+
+
+CLASSES = """import functools
+{head}
+
+WIDTH = {width}
+
+
+class Net:
+    @classmethod
+    def build(cls, a):
+        return dict(v=a * WIDTH)
+
+    def train(self, a):
+        return dict(v=a * WIDTH)
+
+    def __call__(self, a):
+        return dict(v=a * WIDTH)
+
+
+def helped(a, net):
+    return dict(v=net.build(a))
+
+
+task = {task}
+"""
+#: Each way for a class to be a part of the swept function.
+PARTS = {
+    "bound by a partial": "functools.partial(helped, net=Net)",
+    "held by a partial": "functools.partial(helped, net=[Net])",
+    "bound beside an imported task": "functools.partial(imported, net=Net)",
+    "an instance bound": "functools.partial(helped, net=Net().train)",
+    "called": "Net()",
+    "a method": "Net().train",
+    "a class method": "Net.build",
+}
+
+
+def in_a_worker(task, given, monkeypatch):
+    """The record a worker takes of the driver's ``task``: its `__main__` is
+    the launcher's, and what the driver took came with the runner, pickled."""
+    given = pickle.loads(pickle.dumps(given))
+    with monkeypatch.context() as patch:
+        launcher = types.ModuleType("__main__")
+        launcher.__file__ = pickle.__file__
+        patch.setitem(sys.modules, "__main__", launcher)
+        return project_fingerprints(task, scripts=given)
+
+
+@pytest.mark.parametrize("task", PARTS.values(), ids=PARTS)
+def test_a_class_of_the_script_is_recorded_alike_in_every_process(
+    code, monkeypatch, task
+):
+    """A class says only the name of its module, `__main__`, which in a worker
+    is the launcher's: its entry was missing from the cells that a worker ran."""
+    code.write("mushin_t_tasks.py", "def imported(a, net):\n    return net.build(a)\n")
+    head = "from mushin_t_tasks import imported" if "imported" in task else ""
+
+    def taken(name, width):
+        """The record of the script's cells, and that of a worker's."""
+        code.write(f"{name}.py", CLASSES.format(width=width, task=task, head=head))
+        code.forget()
+        main = types.ModuleType("__main__")
+        path = code.root / f"{name}.py"
+        main.__file__, main.__package__ = str(path), None
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "__main__", main)
+            exec(compile(path.read_bytes(), str(path), "exec"), vars(main))
+            given = driver_script_entries((main.task, None))
+            here = project_fingerprints(main.task, scripts=given)
+        return here, in_a_worker(main.task, given, monkeypatch)
+
+    here, there = taken("mushin_t_study", 1)
+    assert here == there
+    assert "mushin_t_study (script)" in there["code"]
+    now = taken("mushin_t_study", 1)
+    assert here == now[0] == now[1]
+    for edited in taken("mushin_t_study", 2):
+        assert changed_project_code(stored(there), edited) == [
+            "mushin_t_study (script)"
+        ]
+    for moved in taken("mushin_t_moved", 1):
+        assert changed_project_code(stored(there), moved) == [
+            "mushin_t_study (script), now mushin_t_moved (script)"
+        ]
+
+
+@pytest.mark.parametrize("task", PARTS.values(), ids=PARTS)
+def test_a_class_of_a_notebook_is_recorded_alike_in_every_process(
+    code, monkeypatch, task
+):
+    code.write("mushin_t_tasks.py", "def imported(a, net):\n    return net.build(a)\n")
+    head = "from mushin_t_tasks import imported"
+    records = {}
+    for width in (1, 2):
+        kernel = Kernel()
+        try:
+            kernel.run(CLASSES.format(width=width, task=task, head=head))
+            root = kernel.ns["task"]
+            given = driver_script_entries((root, None))
+            here = project_fingerprints(root, scripts=given)
+        finally:
+            kernel.close()
+        assert in_a_worker(root, given, monkeypatch) == here
+        records[width] = here
+    assert "Net (notebook)" in records[1]["code"]
+    assert changed_project_code(stored(records[1]), records[1]) == []
+
+
+@pytest.mark.parametrize("given", [{}, {"<driver modules>": []}])
+def test_a_worker_whose_driver_took_no_places_records_none(code, given):
+    """Its record failed, or an earlier mushin pickled the runner: a worker's own
+    guess would lack the classes of the script, and every cell would run again."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    prior = code.module("mushin_t_tasks")
+    task = importlib.import_module("mushin_t_tasks").task
+    now = project_fingerprints(task, scripts=given)
+    assert "places" not in now
+    assert changed_project_code(stored(prior), now) == []
+    assert changed_project_code(stored(now), prior) == []
+    assert merge_project_records(stored(prior), now)["places"] == prior["places"]
+    assert joined_project_records(stored(prior), now)["places"] == prior["places"]
+    target = {"net": {"_target_": "mushin_t_tasks.task"}}
+    cell = cell_project_record(f"mushin_t_{id(given)}", (task,), (), target, given)
+    assert cell["code"] == now["code"] and "places" not in cell
 
 
 def test_the_same_file_under_its_name_in_another_folder_is_no_move(code):
@@ -530,12 +731,13 @@ def test_a_damaged_record_is_no_reason_to_stop(code, tmp_path):
         assert found == ["mushin_t_tasks (file), which the cell's record does not name"]
         same = changed_project_code({"code": {"mushin_t_tasks (file)": value}}, now)
         assert "mushin_t_tasks (file)" in same
-        # Places that are none are an older record's; a package that is none
-        # is another place.
+        # Places that are none are an older record's; a place that is none is
+        # another one.
         damaged = {**stored(now), "places": value}
         assert bool(changed_project_code(damaged, now)) == isinstance(value, dict)
-        damaged["places"] = {"mushin_t_tasks (file)": value}
-        assert bool(changed_project_code(damaged, now)) == bool(value)
+        for held in (value, [value], [[value] * 3], [["mushin_t_tasks (file)"]]):
+            damaged["places"] = {"task": held, "_target_": held}
+            assert changed_project_code(damaged, now)
     for deps in ("garbled", ["x"], 3):
         write_cell_status(
             tmp_path, status="completed", combo={}, attempt=1, code_deps=deps
@@ -588,6 +790,8 @@ def test_a_target_in_a_renamed_script_is_an_edit(code, monkeypatch):
     assert changed_project_code(stored(prior), dashed) == [
         "mushin_t_run:Net (script), now mushin_t_pkg.mushin_t_run:Net (script)"
     ]
+    # Which an older record did not say of a script, so it is not asked.
+    assert changed_project_code(stored(prior, older=True), dashed) == []
     # Another class of the script is no counterpart, and nor is none: a job
     # cannot read the driver's script.
     assert changed(prior, record("mushin_t_run2", target="Head")) == []
@@ -790,14 +994,15 @@ def test_a_sweep_that_an_older_mushin_recorded(tmp_path, sweep):
     assert len(records) == 2
     for path in records:
         status = json.loads(path.read_text())
-        assert status["code_deps"].pop("places") == {"first (script)": None}
+        places = {"task": [["first (script)", "study", None]]}
+        assert status["code_deps"].pop("places") == places
         path.write_text(json.dumps(status))
     values, computed, said = sweep("first.py", 0)
     assert (values, computed) == (["1", "2"], [])
     assert "resume:" not in said
     for path in records:
         status = json.loads(path.read_text())
-        assert status["code_deps"]["places"] == {"first (script)": None}
+        assert status["code_deps"]["places"] == places
     assert sweep("second.py", 0)[1] == ["-", "-"]
 
 
@@ -813,6 +1018,79 @@ def test_a_checkpoint_after_the_script_got_a_new_name(sweep):
     assert "second (script)" in said
 
 
+def test_a_launcher_change_moves_no_class_of_the_script(tmp_path):
+    """Cells of a task from another file that holds one, resumed in the driver
+    and in worker processes: each is handed the checkpoint that the other left,
+    and a finished one is reused."""
+    steps = """
+        import sys
+        from pathlib import Path
+
+
+        def study(a, net, mushin_resume):
+            found = mushin_resume.last_ckpt
+            with open("calls.txt", "a") as f:
+                f.write(f"{found.read_text() if found else '-'} ")
+            Path("last.ckpt").write_text(sys.argv[1])
+            if sys.argv[1] != "last":
+                raise RuntimeError("this cell fails")
+            return dict(v=a * net.width)
+        """
+    study = """
+        import functools
+        import sys
+
+        import mushin
+        from mushin.workflows import MultiRunMetricsWorkflow
+        from steps import study
+
+
+        class Net:
+            width = 3
+
+
+        class Study(MultiRunMetricsWorkflow):
+            task = staticmethod(functools.partial(study, net=Net))
+
+
+        if __name__ == "__main__":
+            run = Study()
+            run.run(
+                a=mushin.multirun([1, 2]),
+                working_dir="wd",
+                resume=True,
+                on_error="nan",
+                launcher=sys.argv[2] if len(sys.argv) > 2 else None,
+            )
+            found = run.to_xarray()
+            print("VALUES", *(found.v.values if "v" in found else []))
+        """
+    (tmp_path / "steps.py").write_text(textwrap.dedent(steps))
+    (tmp_path / "study.py").write_text(textwrap.dedent(study))
+    path = os.pathsep.join([str(tmp_path), *filter(None, sys.path)])
+
+    def sweep(*args):
+        for calls in tmp_path.rglob("calls.txt"):
+            calls.unlink()
+        done = subprocess.run(
+            [sys.executable, "study.py", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": path, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+        handed = [c.read_text().split() for c in tmp_path.rglob("calls.txt")]
+        return done.stdout.rpartition("VALUES")[2].split(), sum(handed, [])
+
+    assert sweep("one") == ([], ["-", "-"])
+    assert sweep("two", "joblib") == ([], ["one", "one"])
+    assert sweep("three") == ([], ["two", "two"])
+    assert sweep("last", "joblib") == (["3", "6"], ["three", "three"])
+    for launcher in ([], ["joblib"]):
+        assert sweep("last", *launcher) == (["3", "6"], [])
+
+
 def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
     """An entry's key holds the names of the files, so under a new name the
     cells are computed again. And what a file keeps of where the task is
@@ -824,13 +1102,14 @@ def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
     assert again[:2] == (["1", "2"], ["-", "-"])
     written = [p for p in tmp_path.rglob("*.json") if p.is_file()]
     assert any("cache" in p.parts for p in written)
-    places = set()
+    places = []
     for path in written:
         status = json.loads(path.read_text())
         if path.name == "mushin_cell_status.json":
             assert set(status["code_deps"]) == {"python", "code", "places"}
-            places |= set(status["code_deps"]["places"].items())
-    assert places == {("first (script)", None), ("second (script)", None)}
+            places += status["code_deps"]["places"].values()
+    first, second = ([[f"{n} (script)", "study", None]] for n in ("first", "second"))
+    assert len(places) == 6 and all(p in (first, second) for p in places)
 
 
 def test_a_moved_task_resumes_to_what_a_fresh_run_computes(tmp_path):
