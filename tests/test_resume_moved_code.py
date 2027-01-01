@@ -677,6 +677,34 @@ def test_a_class_of_the_script_is_recorded_alike_in_every_process(
         ]
 
 
+@pytest.mark.parametrize("missed", ["bound beside an imported task", "called"])
+def test_a_class_that_an_older_worker_did_not_record_runs_again_once(
+    code, monkeypatch, missed
+):
+    """Until mushin 0.23.4 a worker recorded no entry for these two, so an edit
+    to the class went unnoticed there. The cells that the driver ran have it."""
+    code.write("mushin_t_tasks.py", "def imported(a, net):\n    return net.build(a)\n")
+    head = "from mushin_t_tasks import imported" if "imported" in PARTS[missed] else ""
+    text = CLASSES.format(width=1, task=PARTS[missed], head=head)
+    code.write("mushin_t_study.py", text)
+    path = code.root / "mushin_t_study.py"
+    main = types.ModuleType("__main__")
+    main.__file__, main.__package__ = str(path), None
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "__main__", main)
+        exec(compile(path.read_bytes(), str(path), "exec"), vars(main))
+        given = driver_script_entries((main.task, None))
+    now = in_a_worker(main.task, given, monkeypatch)
+    key = "mushin_t_study (script)"
+    older = {"python": now["python"], "code": dict(now["code"])}
+    assert changed_project_code(older, now) == []
+    del older["code"][key]
+    assert changed_project_code(older, now) == [
+        f"{key}, which the cell's record does not name"
+    ]
+    assert changed_project_code(stored(now), now) == []
+
+
 @pytest.mark.parametrize("task", PARTS.values(), ids=PARTS)
 def test_a_class_of_a_notebook_is_recorded_alike_in_every_process(
     code, monkeypatch, task

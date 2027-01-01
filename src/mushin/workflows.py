@@ -10643,7 +10643,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             without its main block and docstrings: an edit anywhere in it
             re-runs the cells, and a comment, a docstring or formatting does
             not (so neither does a prompt a decorator reads from a
-            docstring). The task function's own source is compared as text,
+            docstring). Code that moved counts as edited, once: the file that
+            defines the task (or ``pre_task``) has a new name, the function is
+            in another file, that file is started another way (``python -m
+            pkg.study`` for ``python study.py``), or a package gained or lost
+            its ``__init__.py``. The task function's own source is compared as text,
             as before, so any edit to it re-runs its cells, a comment
             included, and so are the values it closes over and the defaults
             of its parameters that its source does not write as literals (a
@@ -10822,8 +10826,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             recomputing, so a cell computed in one sweep is free in another.
             Newly-computed cells are stored there. Complements ``resume`` (which
             reuses within a single ``working_dir``); a changed config value, an
-            edited task body or an edited project file is a cache miss. An
-            entry an earlier mushin wrote is recomputed once. Files are read
+            edited task body, an edited project file or code that moved is a
+            cache miss. An entry of mushin 0.23.4 or earlier does not say where
+            its code was: it is found while the files hold the same code. Files are read
             as they are on disk (see ``resume``): after editing a module in a
             running process, reload it (or restart) before using the cache, or
             the old code's results are stored under the new code's key. When

@@ -204,7 +204,9 @@ rules:
   an edit. Renaming the file that defines the task is one, and so is moving
   the task to another file, or starting that file another way (an import of
   what was a script, `python -m pkg.study` for `python study.py`): the cells
-  run again once. Do that between sweeps, not during one. In a notebook, the
+  run again once. Do that between sweeps, not during one. A sweep or a
+  `cache_dir` of mushin 0.23.4 or earlier does not show every such move: resume
+  the sweep once before moving its code, and start a new cache after. In a notebook, the
   functions and classes its cells define that
   the task reaches by name, or that an annotation of that code names (a
   string one too; not through a type alias such as `Opt = Optional[Helper]`),

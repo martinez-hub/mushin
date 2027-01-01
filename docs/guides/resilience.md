@@ -282,22 +282,33 @@ way (a program imports what was a script, or `python study.py` becomes
 hold, and is compared under the new name from then on. What runs with the task
 can differ there: an import runs the whole file, in each worker process too,
 where a script's own lines run in the driver alone, and `-m` runs the package's
-`__init__.py` first. The same goes for a `pre_task`, for a function that a
-`functools.partial` task binds, and for a class of the script that the config
-names as `_target_`, and a checkpoint that an interrupted cell left is not
-resumed from either. To keep a sweep's cells, rename or move its code once the
+`__init__.py` first (so a package that gains or loses an `__init__.py` with code
+in it counts too). The same goes for a `pre_task`, also one replaced by another
+function of its file, for a function that a `functools.partial` task binds, and
+for a class of the script that the config names as `_target_`. A checkpoint that
+an interrupted cell left is not resumed from either, and `cache_dir=` computes
+the cells again. To keep a sweep's cells, rename or move its code once the
 sweep is done. Only the names count, not the folders they are in: a copy of the
 project on another machine, or under another path, reuses the cells while its
 code is the same.
+
+mushin 0.23.4 and earlier recorded which files the cells used, not which of them
+the task was in, so a resume of their cells misses some moves: a task that went
+to a file its cells already used, a `pre_task` replaced by another function of
+its file, a script started as part of a package without an `__init__.py`.
+Resume such a sweep once before moving its code, and its cells are recorded in
+full. What those versions left in a `cache_dir` stays as it is: after such a
+move, use a new one.
 
 Some code runs for a task without the comparison following it, so an edit to it
 goes unnoticed in a script and in a module alike: a file that only the program
 uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
 factory was given calls in its own file, a submodule that
 `from package import *` takes from the package's `__all__`, and a module that a
-`try: import` found only after the cells ran. So does an import that only the
-program makes (`import my_models`, where the task is in another file) when the
-program gains it or drops it. Use a fresh `working_dir` after such an edit.
+`try: import` found only after the cells ran. Where the task is in another file
+than the program, so does an import that only the program makes (`import
+my_models`) when the program gains it or drops it, and starting the program with
+`-m`. Use a fresh `working_dir` after such an edit.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a

@@ -6911,11 +6911,16 @@ def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
     earlier): by the entries ``held`` that it has.
 
     The code is where it was if the record names its entry, unless the record
-    is of code in a script or a notebook and none of this run's is in one. A
-    cell computed before the upgrade is not to run again for it, so what such a
-    record cannot tell is left: a function moved to a module that its cells
-    already used, and a script run as part of another package where neither
-    package has an ``__init__.py``."""
+    is of code in a script or a notebook and none of this run's is in one. The
+    upgrade alone is no reason to run a cell again, so what such a record cannot
+    tell is left: a function moved to a module that its cells already used, a
+    ``pre_task`` that became another of its file, and a script run as part of
+    another package where neither package has an ``__init__.py``.
+
+    One kind of record has no entry of code that did not move: a worker process
+    could not find a class of the script or notebook that an imported function's
+    partial binds, or that the task is an object of, so an edit to that class
+    went unnoticed. Its cells run again once, and the new record has it."""
     code = current["code"]
     ran, runs = (
         {k for k in each if k.endswith((" (script)", " (notebook)")) and ":" not in k}
