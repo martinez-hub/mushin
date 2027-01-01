@@ -6851,6 +6851,15 @@ def joined_project_records(prior, current):
     return {**prior, **current, "code": {**prior["code"], **current["code"]}}
 
 
+def compared_places(record: dict) -> dict[str, list]:
+    """The places of ``record`` that `_moved_code` compares as such: all but
+    `FOLDERS`, whose change shows in the entries. Empty where it says none."""
+    places = record.get("places")
+    if not isinstance(places, dict):
+        return {}
+    return {role: held for role, held in places.items() if role != FOLDERS}
+
+
 def _placed(record: dict, role: str, package: bool = True) -> list[tuple[str, str]]:
     """The places ``record`` has for ``role`` (`_root_places`), each as
     ``(entry, name)``, the entry's key with the ``package`` a script runs as part

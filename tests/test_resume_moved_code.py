@@ -11,11 +11,13 @@ the models) was compared by nothing."""
 
 import copy
 import functools
+import hashlib
 import importlib
 import json
 import os
 import pickle
 import random
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -61,13 +63,16 @@ def code(tmp_path, monkeypatch):
 
         @staticmethod
         def forget():
-            for name in set(sys.modules) - before:
-                # A package that is a folder alone has no file, but a path.
+            def inside(name):
+                # A package that is a folder alone has no file, but a path,
+                # which is read from its parent: judged before any is removed.
                 module = sys.modules[name]
                 file = getattr(module, "__file__", None)
                 paths = [file] if file else list(getattr(module, "__path__", []))
-                if any(tmp_path in Path(path).parents for path in paths):
-                    del sys.modules[name]
+                return any(tmp_path in Path(path).parents for path in paths)
+
+            for name in [n for n in set(sys.modules) - before if inside(n)]:
+                del sys.modules[name]
 
         @classmethod
         def script(cls, file, package=None):
@@ -1223,6 +1228,89 @@ def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
             places += status["code_deps"]["places"].values()
     first, second = ([[f"{n} (script)", "study", None]] for n in ("first", "second"))
     assert len(places) == 6 and all(p in (first, second) for p in places)
+
+
+def test_cache_dir_tells_which_file_the_task_is_from(tmp_path):
+    """Two files that import each other are in the record of a task from either,
+    so the files' digests are the same. An entry from before the places were in its
+    key is found again, but not by a resume that has just seen the task move."""
+    for name, other, scale in (("one", "two", 1), ("two", "one", 5)):
+        text = f"import {other}\n\n\ndef task(x):\n    with open('ran.txt', 'w'):\n"
+        text += f"        return dict(score=x * {scale})\n"
+        (tmp_path / f"{name}.py").write_text(text)
+    study = """
+        import importlib
+        import sys
+
+        import mushin
+        from mushin.workflows import MultiRunMetricsWorkflow
+
+
+        class Study(MultiRunMetricsWorkflow):
+            task = staticmethod(importlib.import_module(sys.argv[1]).task)
+
+
+        if __name__ == "__main__":
+            run = Study()
+            run.run(
+                x=mushin.multirun([1, 2]),
+                working_dir=sys.argv[2],
+                resume=True,
+                cache_dir="cache",
+            )
+            print("VALUES", *run.to_xarray().score.values)
+        """
+    (tmp_path / "study.py").write_text(textwrap.dedent(study))
+    path = os.pathsep.join([str(tmp_path), *filter(None, sys.path)])
+
+    def sweep(name, folder):
+        for ran in tmp_path.rglob("ran.txt"):
+            ran.unlink()
+        done = subprocess.run(
+            [sys.executable, "study.py", name, folder],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": path, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+        values = done.stdout.rpartition("VALUES")[2].split()
+        return values, len(list(tmp_path.rglob("ran.txt")))
+
+    def entries():
+        return {p.name for p in (tmp_path / "cache").iterdir()}
+
+    assert sweep("one", "first") == (["1", "2"], 2)
+    statuses = [
+        json.loads(p.read_text())
+        for p in (tmp_path / "first").rglob("mushin_cell_status.json")
+    ]
+    ones = entries()
+    assert len(statuses) == len(ones) == 2
+    assert sweep("two", "first") == (["5", "10"], 2)
+    assert len(entries()) == 4
+    assert sweep("one", "second") == (["1", "2"], 0)
+    assert sweep("two", "second") == (["5", "10"], 0)
+
+    # As mushin 0.23.4 left the directory: the entries of `one` alone, by the
+    # fingerprints without the places.
+    for name in entries() - ones:
+        shutil.rmtree(tmp_path / "cache" / name)
+    renamed = set()
+    for status in statuses:
+        key = f"{status['config_hash']}:{status['code_hash']}:"
+        key += json.dumps(status["code_deps"]["code"], sort_keys=True)
+        places = json.dumps(status["code_deps"]["places"], sort_keys=True)
+        was, older = (
+            hashlib.sha256(k.encode()).hexdigest()[:32]
+            for k in (f"{key}:{places}", key)
+        )
+        (tmp_path / "cache" / was).rename(tmp_path / "cache" / older)
+        renamed.add(older)
+    assert sweep("one", "third") == (["1", "2"], 0)
+    assert entries() == renamed
+    assert sweep("two", "third") == (["5", "10"], 2)
+    assert entries() > renamed and len(entries()) == 4
 
 
 def test_a_moved_task_resumes_to_what_a_fresh_run_computes(tmp_path):
