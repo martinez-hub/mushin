@@ -6782,8 +6782,10 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
       does not name. The same file run as a script and imported gives two
       keys and two digests, so it is compared by the other one where
       ``prior`` has that. Under neither name it was renamed, or the root was
-      moved to it, and it is unchanged if ``prior`` holds its digest as
-      either.
+      moved to it, and it is unchanged if ``prior`` holds its digest: a
+      script's as either, but a module's only as a module. An import runs the
+      whole file, so what the root does not name there counts, and the part
+      it names, the digest as a script, says nothing of the rest.
     - Then also the files the root's file reaches: a package's files name
       each other by relative imports, so none is edited when the package gets
       a new name. One ``prior`` does not name is unchanged if a file that is
@@ -6805,7 +6807,8 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
                 changed.append(key)
             continue
         renamed.update(forms.values() or {code[key]})
-        if not {code[key], *forms.values()} & set(prior.values()):
+        same = {code[key]} if key.endswith(" (file)") else {code[key], *forms.values()}
+        if not same & set(prior.values()):
             changed.append(f"{key}, which the cell's record does not name")
     new = [k for k in code if k not in prior and k not in roots]
     gone = {k: digest for k, digest in prior.items() if k not in code}

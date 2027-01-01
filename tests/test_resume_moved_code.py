@@ -9,6 +9,7 @@ import does (it registers the models) was compared by nothing."""
 import importlib
 import json
 import os
+import random
 import subprocess
 import sys
 import types
@@ -35,6 +36,7 @@ def code(tmp_path, monkeypatch):
     running that file takes them."""
     monkeypatch.syspath_prepend(str(tmp_path))
     before = set(sys.modules)
+    drawn = random.getstate()
 
     class Code:
         root = tmp_path
@@ -88,6 +90,7 @@ def code(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     yield Code
     Code.forget()
+    random.setstate(drawn)  # a file that the test ran may seed it
 
 
 def stored(record):
@@ -160,6 +163,51 @@ def test_a_task_moved_alone_out_of_its_script_is_no_edit(code):
     prior = stored(code.script("mushin_t_old.py"))
     code.write("mushin_t_tasks.py", TASK.format(bias=0))
     assert changed_project_code(prior, code.module("mushin_t_tasks")) == []
+
+
+@pytest.mark.parametrize("first", ["script", "module"])
+@pytest.mark.parametrize(
+    "more",
+    [
+        "def other():\n    return 1\n",
+        "globals()['helper'] = lambda a: 7 * a\n",
+        "import random\n\nrandom.seed(1)\n",
+    ],
+)
+def test_a_task_moved_into_a_file_that_holds_more_is_an_edit(code, first, more):
+    """An import runs the whole file, so what the task does not name counts
+    there, and the record says nothing of it."""
+    code.write("mushin_t_old.py", TASK.format(bias=0))
+    prior = stored(take(code, first, "mushin_t_old.py"))
+    code.write("mushin_t_tasks.py", TASK.format(bias=0) + "\n\n" + more)
+    changed = changed_project_code(prior, code.module("mushin_t_tasks"))
+    assert changed == ["mushin_t_tasks (file), which the cell's record does not name"]
+
+
+def test_what_did_not_count_in_a_script_counts_once_it_is_imported(code):
+    """Moved with the task, it runs the cells again once: their old record
+    could not tell a later edit to it."""
+    seed = "import random\n\nrandom.seed({})\n\n\n" + TASK.format(bias=0)
+    code.write("mushin_t_old.py", seed.format(0))
+    prior = stored(code.script("mushin_t_old.py"))
+    code.write("mushin_t_tasks.py", seed.format(0))
+    moved = code.module("mushin_t_tasks")
+    (changed,) = changed_project_code(prior, moved)
+    assert changed.startswith("mushin_t_tasks (file)")
+    code.write("mushin_t_tasks.py", seed.format(1))
+    now = code.module("mushin_t_tasks")
+    assert changed_project_code(stored(moved), now) == ["mushin_t_tasks (file)"]
+
+
+def test_a_task_moved_into_a_script_is_compared_as_a_script_is(code):
+    """What the task does not name there never counts (the run block)."""
+    code.write("mushin_t_old.py", TASK.format(bias=0))
+    prior = stored(code.module("mushin_t_old"))
+    block = "\n\nif __name__ == '__main__':\n    print(task(1))\n"
+    for bias, changes in ((0, 0), (1, 1)):
+        code.write("mushin_t_new.py", TASK.format(bias=bias) + block)
+        now = code.script("mushin_t_new.py")
+        assert len(changed_project_code(prior, now)) == changes
 
 
 def test_a_renamed_package_is_compared_file_by_file(code):
