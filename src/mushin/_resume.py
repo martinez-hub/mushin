@@ -6764,31 +6764,31 @@ def _no_code() -> str:
     return _short_hash(_canonical_dump(ast.parse("")).encode())
 
 
-def _forms(key: str, digest: str, where) -> dict[str, str]:
-    """The entries the file of root entry ``key`` gives as the driver script
-    and as a module, by the keys they have. Empty when the file no longer
-    gives ``digest``, the entry the run took (it was edited since), and for a
-    root with no file (a notebook)."""
+def _as_module(key: str, digest: str, where) -> tuple[str, str] | None:
+    """The entry that the driver script of root entry ``key`` has as a module:
+    its key and digest. None when the file no longer gives ``digest``, the entry
+    the run took (it was edited since), and for a root with no file (a
+    notebook)."""
     try:
-        path, module = Path(where["file"]), where["module"]
-        forms = {
-            f"{path.stem} (script)": _script_digest(path, frozenset(where["names"]))[0],
-            f"{module} (file)": _parsed(path)[0],
-        }
+        path = Path(where["file"])
+        if _script_digest(path, frozenset(where["names"]))[0] != digest:
+            return None
+        return f"{where['module']} (file)", _parsed(path)[0]
     except Exception:  # noqa: BLE001 - not comparable under another name, so the cell runs
-        return {}
-    return forms if forms.get(key) == digest else {}
+        return None
 
 
-def _imports_any_for_effect(where) -> bool:
-    """Whether the file of a root entry imports a project module for what the
-    import does (`_imports_for_effect`); also where that cannot be told."""
-    import ast
-
-    try:
-        return bool(_imports_for_effect(ast.parse(Path(where["file"]).read_bytes())))
-    except (OSError, SyntaxError, ValueError, RecursionError):
-        return True
+def _unmatched(entries: dict[str, str], others) -> list[str]:
+    """The keys of ``entries`` whose digest no one of ``others`` has, each of
+    which stands for one entry."""
+    left = list(others)
+    keys = []
+    for key, digest in entries.items():
+        if digest in left:
+            left.remove(digest)
+        else:
+            keys.append(key)
+    return keys
 
 
 def _moved_code(prior: dict, code: dict, roots) -> list[str]:
@@ -6799,54 +6799,64 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
 
     - The file a root (the task, ``pre_task``) is defined in, that ``prior``
       does not name: it was renamed, the root was moved to it, or it ran as a
-      script and is imported now, or the reverse.
+      script and is imported now, or the reverse. It is unchanged if ``prior``
+      holds its digest as what it is, a module's or a script's.
 
-      A module is unchanged only if ``prior`` holds its digest. An import runs
-      the whole file, so what the root does not name there counts, and a
-      script's entry says nothing of it, be it of the same file or of one of
-      the same name (`study.py`, whose task moved to `lib/study.py`). Where the
-      digest is that of a script, which held no more than what counted, the
-      file may hold no import for its effect either: a worker process runs a
-      module's, and never ran the script's.
-
-      A script is compared with the module it was where ``prior`` has that,
-      else it is unchanged if ``prior`` holds its digest as either.
-    - Then also the files the root's file reaches, which ``prior`` does not
-      name: no later edit to them would be seen. One is unchanged if a file
-      that is gone had its digest (a package's files name each other by
-      relative imports, so none is edited when the package gets a new name),
-      or if it holds no code (an empty ``__init__.py``).
+      A script and a module are not one computation: an import runs the whole
+      file, in each worker process too, where a script's own steps run in the
+      driver alone. So one is taken for the other only where the file reaches
+      no other project file with code, which it could change (a model that it
+      registers), and then a module only if the script held no more than what
+      counted, and a script by its digest as either. Its name says nothing:
+      `study.py` and the `lib/study.py` that its task moved to are both
+      ``study (script)``.
+    - Then also the files that the root's file reaches. Those that ``prior``
+      does not name and those of its files that are gone are matched one to
+      one by their digests: a package's files name each other by relative
+      imports, so none is edited when the package gets a new name. One with no
+      match was edited, added or dropped. A file with no code (an empty
+      ``__init__.py``) needs none. So too where the script kept its name
+      (`python -m one.run`, then `python -m two.run`), if files of both kinds
+      are there; a file that is only new may be one that an earlier mushin did
+      not record.
     - A ``_target_`` in the driver script (``run:Net (script)``), which the
       config names without the script's name: compared with the one of the
       same name that is gone."""
     # What a damaged record holds in place of a digest matches none.
     prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
+    files = {k: digest for k, digest in prior.items() if k.endswith(" (file)")}
+    scripts = [d for k, d in prior.items() if k.endswith(" (script)") and ":" not in k]
+    empty = _no_code()
     moved = [key for key in roots if key in code and key not in prior]
     changed: list[str] = []
-    elsewhere = False  # whether a root's file is read as another one was
+    taken: list[str] = []  # the digests of the moved roots' files, as either
     for key in moved:
-        module = key.endswith(" (file)")
-        forms = _forms(key, code[key], roots[key])
-        known = [k for k in forms if k in prior]
-        if module:
-            held = [k for k, digest in prior.items() if digest == code[key]]
-            same = any(k.endswith(" (file)") for k in held) or (
-                bool(held and forms) and not _imports_any_for_effect(roots[key])
-            )
-        elif known:
-            same = all(prior[k] == forms[k] for k in known)
+        name, whole = _as_module(key, code[key], roots[key]) or (None, code[key])
+        either = {code[key], whole}
+        taken += either
+        alone = not any(
+            k.endswith(" (file)") and k != key and digest != empty
+            for k, digest in code.items()
+        )
+        if key.endswith(" (file)"):
+            same = code[key] in files.values() or (alone and code[key] in scripts)
         else:
-            same = not {code[key], *forms.values()}.isdisjoint(prior.values())
-        elsewhere |= module or not known
+            held = [files[name]] if name in files else files.values()
+            same = code[key] in scripts or (alone and not either.isdisjoint(held))
         if not same:
+            named = name in files
             changed.append(
-                key if known else f"{key}, which the cell's record does not name"
+                key if named else f"{key}, which the cell's record does not name"
             )
-    new = [k for k in code if k not in prior and k not in roots]
     gone = {k: digest for k, digest in prior.items() if k not in code}
-    if elsewhere:
-        held = {*gone.values(), _no_code()}
-        changed += [k for k in new if k.endswith(" (file)") and code[k] not in held]
+    lost = {k: d for k, d in gone.items() if k in files and d != empty}
+    new = {k: d for k, d in code.items() if k not in prior and k not in roots}
+    added = {k: d for k, d in new.items() if k.endswith(" (file)") and d != empty}
+    if moved or (added and lost and any(k.endswith(" (script)") for k in code)):
+        changed += _unmatched(added, lost.values())
+        if not changed:  # else the edited file's old name says nothing more
+            missing = _unmatched(lost, [*taken, *added.values()])
+            changed += [f"{k}, which is gone" for k in missing]
     for k in new:
         script, colon, name = k.partition(":")
         same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]

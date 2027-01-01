@@ -247,16 +247,16 @@ extending the grid and resuming reuses the completed cells. A project module
 that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
 does (`import my_models`, which registers the models). A
-renamed file is still compared: unchanged, its cells are reused; edited, they
-run again. So is a task that moved to another file, and a script that a program
-later imports. An import runs the whole file, in each worker process too, so
-there all of it counts, a `random.seed(0)` or an `import my_models` included.
-The cells of a script are reused if the file now imported holds the code that
-counted for them and nothing more, no such import either, and run again once
-otherwise. They also run again once if the move adds a project file that holds
-code (the new package's `__init__.py`, say), or if the task came
-from a notebook. A task that moved into a driver script is compared by what
-counts in a script. (`cache_dir=` keys on the files' names too, so there a
+renamed file is still compared: unchanged, with the project files it uses, its
+cells are reused; edited, they run again. So is a task that moved to another
+file. But a script and a module are not one thing: an import runs the whole
+file, in each worker process too, where a script's own lines run in the driver
+alone. Once a program imports what was a script, the cells are reused only if
+the file holds the code that counted for them and nothing more, and runs no
+other project file that holds code (one it imports, or its package's
+`__init__.py`); otherwise they run again once. Once an imported file is run as
+a script, they are reused if it runs no such file. A task that came from a
+notebook runs again once. (`cache_dir=` keys on the files' names too, so there a
 renamed file's cells are computed again.) The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
@@ -291,8 +291,11 @@ goes unnoticed in a script and in a module alike: a file that only the program
 uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
 factory was given calls in its own file, a submodule that
 `from package import *` takes from the package's `__all__`, and a module that a
-`try: import` found only after the cells ran. Use a fresh `working_dir` after
-editing such code.
+`try: import` found only after the cells ran. And some moves go unnoticed:
+`python study.py` that becomes `python -m package.study`, a task that moves to
+a file its cells already used, and an imported file that is later run where its
+main block, or its `__name__`, changes what the task reads. Use a fresh
+`working_dir` after editing such code, or after moving a project's files about.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
