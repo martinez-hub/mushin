@@ -572,7 +572,7 @@ def one_run(p):
 
 
 def for_its_effect(p):
-    """in the program's own file a module imported only for its effect and a function looked up by its name are not seen; with the function in an imported file they are, but in cells from before it was moved there"""
+    """a module imported only for its effect is seen, whether the program defines the function or imports it, but not if the program also reads a name of that module, nor in a notebook that imports the function; a function looked up by its name is not seen in the program's own file"""
     study = """
 import mushin
 import models
@@ -595,27 +595,48 @@ if __name__ == "__main__":
     (p.dir / "models.py").write_text(models)
     (p.dir / "study.py").write_text(study + run)
     assert p.cells() == 2
-    p.edit("models.py", "1 * x", "2 * x")
     p.edit("study.py", "    return x\n", "    return x + 1\n")
     assert p.cells() == 0
-    (p.dir / "task.py").write_text(study)
-    (p.dir / "study.py").write_text("import mushin\nfrom task import study\n" + run)
-    assert p.cells() == 0
-    p.edit("models.py", "2 * x", "1 * x")
-    assert p.cells() == 0
     p.edit("models.py", "1 * x", "2 * x")
-    p.edit("study.py", '"out"', '"new"')
+    assert p.cells() == 2
+    # The program also reads a name of the module, for its grid.
+    named = (study + run).replace("import models\n", "from models import XS\n")
+    named = named.replace("multirun([1, 2])", "multirun(XS)").replace("out", "named")
+    (p.dir / "study.py").write_text(named)
+    (p.dir / "models.py").write_text(models + "XS = [1, 2]\n")
+    assert p.cells() == 2
+    p.edit("models.py", "1 * x", "2 * x")
+    assert p.cells() == 0
+    # The program imports both the module and the function.
+    (p.dir / "task.py").write_text(study.replace("import models\n", ""))
+    driver = "import mushin\nimport models\nfrom task import study\n" + run
+    (p.dir / "study.py").write_text(driver.replace("out", "imported"))
     assert p.cells() == 2
     p.edit("models.py", "2 * x", "3 * x")
     assert p.cells() == 2
-    p.edit("task.py", "    return x\n", "    return x + 1\n")
-    assert p.cells() == 2
+    for factor, computed in ((3, 2), (4, 0)):
+        p.edit("models.py", "3 * x", f"{factor} * x")
+        code, _, err, cells = p.python("-c", IMPORTED_IN_A_NOTEBOOK)
+        assert (code, cells) == (0, computed), err
+
+
+IMPORTED_IN_A_NOTEBOOK = """
+from IPython.core.interactiveshell import InteractiveShell
+shell = InteractiveShell.instance()
+def run(cell): shell.run_cell(cell).raise_error()
+run("import mushin, models")
+run("from task import study")
+run("study.run(x=mushin.multirun([1, 2]), working_dir='notebook', resume=True)")
+"""
 
 
 def moved(p):
-    """once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later, but edits to the function itself are"""
+    """with a new name for the function's file, or with the function moved from the program to another file, its cells are still reused; an edit made then or later to code that it names is seen, and one to a line run only for its effect is not, until the cells are computed from that file"""
     study = """
+import random
 import mushin
+
+random.seed(0)
 
 def helper(x):
     return 1 * x
@@ -633,17 +654,24 @@ if __name__ == "__main__":
     assert p.cells() == 2
     p.edit("study.py", "1 * x", "2 * x")
     assert p.cells() == 2
-    p.edit("study.py", "2 * x", "3 * x")
     (p.dir / "study.py").rename(p.dir / "renamed.py")
     assert p.cells(file="renamed.py") == 0
+    p.edit("renamed.py", "2 * x", "3 * x")
+    assert p.cells(file="renamed.py") == 2
     p.edit("renamed.py", "3 * x", "4 * x")
-    assert p.cells(file="renamed.py") == 0
-    (p.dir / "task.py").write_text(study.replace("1 * x", "5 * x"))
+    (p.dir / "renamed.py").rename(p.dir / "study.py")
+    assert p.cells() == 2
+    (p.dir / "task.py").write_text(study.replace("1 * x", "4 * x"))
     (p.dir / "study.py").write_text("import mushin\nfrom task import study\n" + run)
     assert p.cells() == 0
-    p.edit("task.py", "5 * x", "6 * x")
+    p.edit("task.py", "seed(0)", "seed(1)")
     assert p.cells() == 0
-    p.edit("task.py", "dict(y=helper(x))", "dict(y=helper(x) + 1)")
+    p.edit("task.py", "4 * x", "5 * x")
+    assert p.cells() == 2
+    p.edit("task.py", "seed(1)", "seed(2)")
+    assert p.cells() == 2
+    (p.dir / "other.py").write_text(study.replace("1 * x", "6 * x"))
+    p.edit("study.py", "from task", "from other")
     assert p.cells() == 2
 
 
@@ -660,7 +688,7 @@ assert (mean == ds["score"].sel(x=1)).all(), mean
 
 
 def run_or_imported(p):
-    """once the file that was run is imported, or the reverse, edits to the rest of it are not seen, then or later"""
+    """once the file that was run is imported, or the reverse, its cells are still reused, and an edit to code that the function names is seen"""
     study = """
 import mushin
 
@@ -684,7 +712,7 @@ if __name__ == "__main__":
         ((imports[0], imports[1].format("imported")), ("study.py",), "imported"),
     ):
         text = study.replace('go("run")', f'go("{folder}")')
-        for run, bias, computed in ((first, 0, 2), (then, 1, 0), (then, 2, 0)):
+        for run, bias, computed in ((first, 0, 2), (then, 0, 0), (then, 1, 2)):
             (p.dir / "study.py").write_text(text.replace("BIAS = 0", f"BIAS = {bias}"))
             code, _, err, cells = p.python(*run)
             assert (code, cells) == (0, computed), (folder, bias, cells, err)
@@ -788,7 +816,7 @@ def waiting_job(p):
 
 
 def record_lost(p):
-    """a cell that lost its record runs again, but not (the gap) if a killed resume had copied it and the copy lost its record too"""
+    """a cell that lost its record runs again, also if a killed resume had copied it and the copy lost its record too"""
 
     def lose():
         """Delete each record of the cell x=2, seed=0, and say how many."""
@@ -808,13 +836,7 @@ def record_lost(p):
     with under_way(p, "dict(x=mushin.multirun([1, 2, 3]))"):
         pass
     assert lose() == 2
-    p.edit("helper.py", "return 2 * x", "return 3 * x")
-    code, _, err, count = p.python("study.py")
-    assert (code, count) == (0, 5), err
-    assert "'seed=0,x=2' has a result recorded before mushin" in err, err
-    show = "import mushin; print(mushin.collect('out').score.values.tolist())"
-    _, out, err, _ = p.python("-c", show)
-    assert out.splitlines()[-1] == "[[3.0, 4.0, 5.0], [4.0, 7.0, 8.0]]", out + err
+    assert p.cells() == 1
 
 
 def collect_first(p):

@@ -76,7 +76,7 @@
        from a Function to a Table of Results\\[4pt]
        \large Technical report for version \MushinVersion{}}
 \author{Josu\'e Mart\'{\i}nez-Mart\'{\i}nez}
-\date{December 2026}
+\date{January 2027}
 
 \begin{document}
 \maketitle
@@ -248,9 +248,8 @@ It has blind spots, which a user should know. After a change to any of these, sw
 \item \textbf{Files it does not follow}: a data or settings file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
 \item \textbf{Values}: an environment variable, a command-line option or its default, a setting that a later line changes
 (\mbox{\code{CONFIG["lr"] = 0.1}}), and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
-\item \textbf{Code that the function does not name}: in the program's own file, a line run only for its effect, such as
-\code{random.seed(0)} (in a notebook too) or an import that registers models, and a function looked up by a string.
-\item \textbf{The rest of the function's file}, once that file is renamed or imported instead of run (or the reverse), or once the function is moved to another file.
+\item \textbf{Code that the function does not name}: a line run only for its effect (\mbox{\code{random.seed(0)}}), a function looked up by a string and, at times, an import that
+registers models.
 \end{itemize}
 After an edit, restart the program or notebook before it sweeps again: it still runs the code that it has imported, and \mushin{} can record the
 results as the new code's.
@@ -388,9 +387,7 @@ nothing that finished is lost.
 
 \paragraph{A result counts only if its record vouches for it.} The record holds a digest of the file
 of results and a fingerprint of the settings and of the code. A file cut short by a
-full disk does not match its digest, and the cell is computed again. 
-Version \MushinVersion{} has a gap here, fixed in the repository but not yet in a release: after a killed resume, a cell whose record is lost can be reused
-unchecked, even after an edit.
+full disk does not match its digest, and the cell is computed again.
 
 \paragraph{Results are placed by their values.} The dataset puts each result at the parameter values in
 its record, and not at the position at which it ran. A cell without a result is NaN, and the dataset lists the cells that failed.
@@ -475,8 +472,8 @@ lists the files that a cell depends on, and in redun those beyond the function i
 
 Three tools noticed both without a list of files from us, as \mushin{} did: Krum, checkpointer when told to follow variables, and mandala when told to
 follow the functions that one marks. \mushin{} compares imported files whole, which is coarser. We tried four more changes on these four tools. When a function that nothing
-calls was added to the module, and when an edit was undone, \mushin{} computed every cell again and the others none. When the script gave the constant
-another value after importing the module, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum noticed, and mandala because we had marked the function in it.
+calls was added to the module, and when an edit was undone, \mushin{} computed every cell again and the others none. When the script set the constant
+after importing the module and we edited that value, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum noticed, and mandala because we had marked the function in it.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
@@ -501,9 +498,8 @@ from Hydra, are far faster: with every cell saved to disk, pipefunc takes \Overh
 \paragraph{Recovery.} We ran \CrashTrials{} sweeps of \CrashCells{} cells, half of them serially and half on two worker processes. We killed each up to four times
 (\code{SIGKILL}, worker processes included), each time at a random moment after a new cell had started: \CrashKills{} kills in all. Then we let it finish.
 In half of each group we also damaged one or two finished cells after every kill, \CrashDamaged{} in all: we truncated or deleted
-a file of the cell in every copy that \mushin{} keeps. Every sweep ended with exactly the dataset of an undisturbed run. No intact finished cell was
-computed again. But neither were \CrashReused{} of the damaged ones: they had lost their record, and \mushin{}
-reused their results unchecked, the gap of Section~\ref{sec:design}. The values were right only because the function never changed. None of these sweeps ran on SLURM.
+a file of the cell in every copy that \mushin{} keeps. Every sweep ended with exactly the dataset of an undisturbed run. Every damaged cell was
+computed again, and no intact one. None of these sweeps ran on SLURM.
 
 \paragraph{Edits.} We made \EditKinds{} changes, each to a finished sweep, and compared the next run with a sweep from scratch. Some
 of them are known blind spots, so the counts are not rates. \EditStaleCap{} changes made the old results wrong: \mushin{} noticed \EditNoticed{}, and missed

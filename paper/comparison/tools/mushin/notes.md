@@ -1,4 +1,4 @@
-# mushin 0.23.2, Python 3.13
+# mushin 0.23.3, Python 3.13
 
 `DOC` is <https://martinez-hub.github.io/mushin>. No telemetry. Nothing in `sweep.py` is
 written by hand. `resume=True` is an option that it turns on: without it every cell is
@@ -25,7 +25,7 @@ computed again.
   name, a program that the study starts, and values that are not in the code: an environment
   variable, a command-line option, a setting that a later line changes, a notebook's variables.
   `paper/tutorial/claims.py` tests each.
-- **Time**: about 80 ms per cell, most of it Hydra's (`paper/experiments/overhead.py`).
+- **Time**: about 100 ms per cell, most of it Hydra's (`paper/experiments/overhead.py`).
 - One sweep at a time in a folder: a second run stops with an error.
 
 ## Questions
