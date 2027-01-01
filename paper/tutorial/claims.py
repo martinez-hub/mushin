@@ -631,7 +631,7 @@ run("study.run(x=mushin.multirun([1, 2]), working_dir='notebook', resume=True)")
 
 
 def moved(p):
-    """with a new name for the function's file, or with the function moved alone to another file, its cells are still reused; moved with a line that the cells did not count, they are computed once more; in the file it moved to, an edit to any line is seen"""
+    """with a new name for the program, or with the function moved alone from it to another file, its cells are still reused; moved with a line that the cells did not count, to a file of any name, they are computed once more; in the file it moved to, an edit to any line is seen"""
     seed = "\nimport random\nrandom.seed(0)\n"
     study = """
 import mushin
@@ -658,18 +658,25 @@ if __name__ == "__main__":
     assert p.cells(file="renamed.py") == 2
     (p.dir / "renamed.py").unlink()
     # The function moves alone, then with a line run only for its effect.
-    for file, text, computed in (("alone", study, 0), ("seeded", study + seed, 2)):
-        in_folder = run.replace('"out"', f'"{file}"')
+    (p.dir / "lib").mkdir()
+    for file, text, computed in (
+        ("alone", study, 0),
+        ("seeded", study + seed, 2),
+        ("lib/study", study + seed, 2),
+    ):
+        module = file.replace("/", ".")
+        in_folder = run.replace('"out"', f'"out_{module}"')
         (p.dir / "study.py").write_text(text + in_folder)
         assert p.cells() == 2
         (p.dir / f"{file}.py").write_text(text)
-        driver = f"import mushin\nfrom {file} import study\n"
+        driver = f"import mushin\nfrom {module} import study\n"
         (p.dir / "study.py").write_text(driver + in_folder)
         assert p.cells() == computed, file
-    p.edit("seeded.py", "seed(0)", "seed(1)")
-    assert p.cells() == 2
-    p.edit("seeded.py", "1 * x", "2 * x")
-    assert p.cells() == 2
+        if computed:
+            p.edit(f"{file}.py", "seed(0)", "seed(1)")
+            assert p.cells() == 2
+        p.edit(f"{file}.py", "1 * x", "2 * x")
+        assert p.cells() == 2
 
 
 MEAN = """
@@ -685,7 +692,7 @@ assert (mean == ds["score"].sel(x=1)).all(), mean
 
 
 def run_or_imported(p):
-    """once the file that was run is imported, or the reverse, its cells are still reused, and an edit to code that the function names is seen"""
+    """once an imported file is run, its cells are still reused; once the file that was run is imported, they are computed once more if it holds code that they did not count; either way an edit to code that the function names is seen"""
     study = """
 import mushin
 
@@ -704,12 +711,17 @@ if __name__ == "__main__":
 """
     (p.dir / "study.py").write_text(study)
     imports = ("-c", "import study; study.go('{}')")
-    for first, then, folder in (
-        (("study.py",), (imports[0], imports[1].format("run")), "run"),
-        ((imports[0], imports[1].format("imported")), ("study.py",), "imported"),
+    for first, then, folder, again in (
+        (("study.py",), (imports[0], imports[1].format("run")), "run", 2),
+        ((imports[0], imports[1].format("imported")), ("study.py",), "imported", 0),
     ):
         text = study.replace('go("run")', f'go("{folder}")')
-        for run, bias, computed in ((first, 0, 2), (then, 0, 0), (then, 1, 2)):
+        for run, bias, computed in (
+            (first, 0, 2),
+            (then, 0, again),
+            (then, 0, 0),
+            (then, 1, 2),
+        ):
             (p.dir / "study.py").write_text(text.replace("BIAS = 0", f"BIAS = {bias}"))
             code, _, err, cells = p.python(*run)
             assert (code, cells) == (0, computed), (folder, bias, cells, err)
