@@ -1263,8 +1263,8 @@ def test_cache_dir_tells_which_file_the_task_is_from(tmp_path):
     so the files' digests are the same. An entry from before the places were in its
     key is found again, but not by a resume that has just seen the task move."""
     for name, other, scale in (("one", "two", 1), ("two", "one", 5)):
-        text = f"import {other}\n\n\ndef task(x):\n    with open('ran.txt', 'w'):\n"
-        text += f"        return dict(score=x * {scale})\n"
+        text = f"import {other}\n\nSCALE = {scale}\n\n\ndef task(x):\n"
+        text += "    with open('ran.txt', 'w'):\n        return dict(score=x * SCALE)\n"
         (tmp_path / f"{name}.py").write_text(text)
     study = """
         import importlib
