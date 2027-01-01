@@ -692,7 +692,7 @@ assert (mean == ds["score"].sel(x=1)).all(), mean
 
 
 def run_or_imported(p):
-    """once an imported file is run, its cells are still reused; once the file that was run is imported, they are computed once more if it holds code that they did not count; either way an edit to code that the function names is seen"""
+    """where the file imports no other project file: once an imported file is run, its cells are still reused; once the file that was run is imported, they are computed once more if it holds code that they did not count; either way an edit to code that the function names is seen"""
     study = """
 import mushin
 
