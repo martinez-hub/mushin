@@ -60,6 +60,20 @@ updates:
       - dependency-name: "omegaconf"
         versions: [">=2.4"]
 
+  # The technical report compares mushin with other tools at the versions these
+  # files pin, and quotes what it measured there. So no update at all, security
+  # ones included (`ignore` covers both, and the limit alone would not): #650
+  # moved Sacred's setuptools past the last version with the `pkg_resources`
+  # that Sacred imports. A new version comes with a new measurement
+  # (paper/README.md).
+  - package-ecosystem: "pip"
+    directories: ["/paper/comparison/tools/*"]
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: "*"
+
   # GitHub Actions used in CI
   - package-ecosystem: "github-actions"
     directory: "/"

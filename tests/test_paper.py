@@ -23,6 +23,23 @@ def test_the_paper_quotes_its_results_and_cites_its_references():
     assert done.returncode == 0, done.stderr
 
 
+def test_a_pinned_version_must_be_the_measured_one(tmp_path):
+    # #650 moved one; `report.py --check` has to say so.
+    paper = shutil.copytree(
+        PAPER, tmp_path / "paper", ignore=shutil.ignore_patterns("build")
+    )
+    pins = paper / "comparison" / "tools" / "dvc" / "requirements.txt"
+    old = pins.read_text(encoding="utf-8")
+    pins.write_text(re.sub(r"^dvc==.*$", "dvc==0.1", old, flags=re.M), "utf-8")
+    done = subprocess.run(
+        [sys.executable, str(paper / "experiments" / "report.py"), "--check"],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1
+    assert re.fullmatch(r"dvc pins dvc 0\.1, measured with [\d.]+\n", done.stderr)
+
+
 def test_every_listing_is_a_file_with_the_lines_it_asks_for():
     # listings prints nothing, without an error, when a marker is missing.
     tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
