@@ -8,6 +8,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.23.3] - 2027-01-01
+
+### Fixed
+
+- The resilience and agent guides say that a resume does not see a new value of a
+  command-line option or environment variable that the task reads through a global
+  (`ARGS = parser.parse_args()`): it reuses the earlier cells without a warning.
+  Pass such a value to `run()` as an argument of the task, which is compared. (#646)
+- A resume no longer reuses a set-aside result whose status record is gone. When a
+  resume was killed and a cell's record was then lost from both places that held it
+  (the cell's folder and `working_dir/.mushin/`), the next resume took the result
+  for one from before mushin kept records and reused it unchecked, so after an edit
+  an old value could stand among the new ones. The cell now runs again, with the
+  warning that names a completed cell with no record. So does a cell of a sweep from
+  before records that mushin 0.23.2 or earlier set aside in a resume that was then
+  killed, if its folder no longer holds its result: that entry looks the same. (#647)
+- A resume went on reusing old results after an edit to the task's project code in two cases, without a word:
+
+  - **The task's file had a new name, or the task had moved to another file.** A cell's record names each file it compared, so under a new name nothing of it was compared: not an edit made with the rename, nor any later one (an edit to the task function itself was still seen). A file is now also recognized by its content: renamed and unchanged, its cells are reused; changed since, they run again. The same holds for a script that a later program imports, for `python -m pkg.run`, and for a renamed package. A task moved into another file that holds anything more or less, or out of a notebook, cannot be compared with its old record, so its cells run again, once.
+  - **A project module that the driver script imports only for what the import does** (`import my_models`, which registers the models the task looks up). Such a module, one that nothing in the script names, is now compared as the others are. Where the script also defines the task, cells recorded before this upgrade run again once (an unused import of a project module counts as such an import). Where it imports the task, those cells are kept, and only cells computed from now on record the module.
+
+  The checkpoint that `mushin_resume.last_ckpt` hands to a cell follows the same rules. `cache_dir=` now sees an edit to such a module too.
+
+  (#649)
+
+### Misc
+
+- #645, #648, #651, #652
+
+
 ## [0.23.2] - 2026-12-31
 
 ### Fixed
@@ -1354,7 +1384,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.2...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.3...HEAD
+[0.23.3]: https://github.com/martinez-hub/mushin/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/martinez-hub/mushin/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/martinez-hub/mushin/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/martinez-hub/mushin/compare/v0.22.6...v0.23.0
