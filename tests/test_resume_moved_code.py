@@ -9,6 +9,7 @@ import does (it registers the models) was compared by nothing."""
 import importlib
 import json
 import os
+import random
 import subprocess
 import sys
 import types
@@ -35,6 +36,7 @@ def code(tmp_path, monkeypatch):
     running that file takes them."""
     monkeypatch.syspath_prepend(str(tmp_path))
     before = set(sys.modules)
+    drawn = random.getstate()
 
     class Code:
         root = tmp_path
@@ -88,6 +90,7 @@ def code(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     yield Code
     Code.forget()
+    random.setstate(drawn)  # a file that the test ran may seed it
 
 
 def stored(record):
