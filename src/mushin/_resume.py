@@ -6756,20 +6756,39 @@ def joined_project_records(prior, current):
     return {**current, "code": {**prior["code"], **current["code"]}}
 
 
-def _forms(key: str, digest: str, where) -> dict[str, str]:
-    """The entries the file of root entry ``key`` gives as the driver script
-    and as a module, by the keys they have. Empty when the file no longer
-    gives ``digest``, the entry the run took (it was edited since), and for a
-    root with no file (a notebook)."""
+@functools.cache
+def _no_code() -> str:
+    """The digest of a file that holds no code (`_parsed`)."""
+    import ast
+
+    return _short_hash(_canonical_dump(ast.parse("")).encode())
+
+
+def _as_module(key: str, digest: str, where) -> tuple[str, str] | None:
+    """The entry that the driver script of root entry ``key`` has as a module:
+    its key and digest. None when the file no longer gives ``digest``, the entry
+    the run took (it was edited since), and for a root with no file (a
+    notebook)."""
     try:
-        path, module = Path(where["file"]), where["module"]
-        forms = {
-            f"{path.stem} (script)": _script_digest(path, frozenset(where["names"]))[0],
-            f"{module} (file)": _parsed(path)[0],
-        }
+        path = Path(where["file"])
+        if _script_digest(path, frozenset(where["names"]))[0] != digest:
+            return None
+        return f"{where['module']} (file)", _parsed(path)[0]
     except Exception:  # noqa: BLE001 - not comparable under another name, so the cell runs
-        return {}
-    return forms if forms.get(key) == digest else {}
+        return None
+
+
+def _unmatched(entries: dict[str, str], others) -> list[str]:
+    """The keys of ``entries`` whose digest no one of ``others`` has, each of
+    which stands for one entry."""
+    left = list(others)
+    keys = []
+    for key, digest in entries.items():
+        if digest in left:
+            left.remove(digest)
+        else:
+            keys.append(key)
+    return keys
 
 
 def _moved_code(prior: dict, code: dict, roots) -> list[str]:
@@ -6779,44 +6798,90 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
     records share, neither what was edited with the move nor any later edit.
 
     - The file a root (the task, ``pre_task``) is defined in, that ``prior``
-      does not name. The same file run as a script and imported gives two
-      keys and two digests, so it is compared by the other one where
-      ``prior`` has that. Under neither name it was renamed, or the root was
-      moved to it, and it is unchanged if ``prior`` holds its digest: a
-      script's as either, but a module's only as a module. An import runs the
-      whole file, so what the root does not name there counts, and the part
-      it names, the digest as a script, says nothing of the rest.
-    - Then also the files the root's file reaches: a package's files name
-      each other by relative imports, so none is edited when the package gets
-      a new name. One ``prior`` does not name is unchanged if a file that is
-      gone had its digest. With none gone it is one more file, not a renamed
-      one.
+      does not name: it was renamed, the root was moved to it, or it ran as a
+      script and is imported now, or the reverse. It is unchanged if ``prior``
+      holds its digest as what it is, a module's or a script's.
+
+      A script and a module are not one computation: an import runs the whole
+      file, in each worker process too, where a script's own steps run in the
+      driver alone. So one is taken for the other only where the file reaches
+      no other project file with code, which it could change (a model that it
+      registers), and then a module only if the script held no more than what
+      counted, and a script by the whole file, where ``prior`` has it under
+      its name as a module, else by its digest as either. A script's name says
+      nothing: `study.py` and the `lib/study.py` that its task moved to are
+      both ``study (script)``.
+    - Then also the files that the root's file reaches. Those that ``prior``
+      does not name and those of its files that are gone are matched one to
+      one by their digests: a package's files name each other by relative
+      imports, so none is edited when the package gets a new name. One with no
+      match was edited, added or dropped. One with no code (an empty
+      ``__init__.py``) is an edit only if it held some. A file may be left
+      over that is there under another name: a cell that failed twice records
+      the names of both attempts (`joined_project_records`). A script that is
+      gone defined the task, so it is matched too.
+    - So too where the script kept its name (`python -m one.run`, then
+      `python -m two.run`), if files of both kinds are left: one that is only
+      new, or only gone, may be one that only one way to run the script
+      imports (a package's ``__init__.py``, which `python one/run.py` does not
+      run), or that an earlier mushin did not record.
     - A ``_target_`` in the driver script (``run:Net (script)``), which the
       config names without the script's name: compared with the one of the
       same name that is gone."""
     # What a damaged record holds in place of a digest matches none.
     prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
+    files = {k: digest for k, digest in prior.items() if k.endswith(" (file)")}
+    scripts = {
+        k: digest
+        for k, digest in prior.items()
+        if k.endswith(" (script)") and ":" not in k
+    }
+    empty = _no_code()
     moved = [key for key in roots if key in code and key not in prior]
     changed: list[str] = []
-    renamed: set[str] = set()  # the digests of the roots' files, by either name
+    taken: list[str] = []  # the digests of the moved roots' files, as either
     for key in moved:
-        forms = _forms(key, code[key], roots[key])
-        known = [k for k in forms if k in prior]
-        if known:
-            if any(prior[k] != forms[k] for k in known):
-                changed.append(key)
-            continue
-        renamed.update(forms.values() or {code[key]})
-        same = {code[key]} if key.endswith(" (file)") else {code[key], *forms.values()}
-        if not same & set(prior.values()):
-            changed.append(f"{key}, which the cell's record does not name")
-    new = [k for k in code if k not in prior and k not in roots]
+        name, whole = _as_module(key, code[key], roots[key]) or (None, code[key])
+        either = {code[key], whole}
+        taken += either
+        alone = not any(
+            k.endswith(" (file)") and k != key and digest != empty
+            for k, digest in code.items()
+        )
+        if key.endswith(" (file)"):
+            same = code[key] in files.values() or (
+                alone and code[key] in scripts.values()
+            )
+        elif name in files:
+            same = alone and files[name] == whole
+        else:
+            same = code[key] in scripts.values() or (
+                alone and not either.isdisjoint(files.values())
+            )
+        if not same:
+            changed.append(
+                key
+                if name in files
+                else f"{key}, which the cell's record does not name"
+            )
     gone = {k: digest for k, digest in prior.items() if k not in code}
-    if renamed:
-        files = {digest for digest in gone.values() if digest not in renamed}
-        changed += [
-            k for k in new if files and k.endswith(" (file)") and code[k] not in files
-        ]
+    old = {k: digest for k, digest in gone.items() if k in files}
+    old = {k: old[k] for k in _unmatched(old, taken)}  # no root's file before
+    new = {k: d for k, d in code.items() if k not in prior and k not in roots}
+    now = {k: digest for k, digest in new.items() if k.endswith(" (file)")}
+    added = _unmatched(now, old.values())
+    dropped = _unmatched(old, now.values())
+    in_script = any(k.endswith(" (script)") for k in code)
+    if moved or (in_script and added and dropped):
+        changed += [k for k in added if now[k] != empty]
+        if not changed:  # else the edited file's old name says nothing more
+            held = {empty, *taken, *now.values()}
+            lost = [
+                k for k in dropped if old[k] not in held or (added and old[k] != empty)
+            ]
+            if moved:
+                lost += [k for k in gone if k in scripts and gone[k] not in taken]
+            changed += [f"{k}, which is gone" for k in lost]
     for k in new:
         script, colon, name = k.partition(":")
         same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]

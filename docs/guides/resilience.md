@@ -247,15 +247,17 @@ extending the grid and resuming reuses the completed cells. A project module
 that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
 does (`import my_models`, which registers the models). A
-renamed file, or one run as a script and later imported, is still compared:
-unchanged, its cells are reused; edited, they run again. (What did not count in
-the script, a `random.seed(0)` say, still does not for the cells that it
-computed.) The same goes for a task that moved to another file: its cells are
-reused if the new file holds the code that counted in the old one and nothing
-more, and run again once if it holds anything else, or if the task came from a
-notebook. A task that moved into a driver script is compared by what counts in a
-script. (`cache_dir=` keys on the files' names too, so there a renamed file's
-cells are computed again.) The task
+renamed file is still compared: unchanged, and using the same project files, its
+cells are reused; edited, they run again. So is a task that moved to another
+file. But a script and a module are not one thing: an import runs the whole
+file, in each worker process too, where a script's own lines run in the driver
+alone. Once a program imports what was a script, the cells are reused only if
+the file holds the code that counted for them and nothing more, and runs no
+other project file that holds code (one it imports, or its package's
+`__init__.py`); otherwise they run again once. Once an imported file is run as
+a script, they are reused if it runs no such file. A task that came from a
+notebook runs again once. (`cache_dir=` keys on the files' names too, so there a
+renamed file's cells are computed again.) The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
 its cells run again (a value mushin cannot compare faithfully, such as an
@@ -283,6 +285,19 @@ script rule follows names, so a statement that changes an object in place
 definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
+
+Some code runs for a task without the comparison following it, so an edit to it
+goes unnoticed in a script and in a module alike: a file that only the program
+uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
+factory was given calls in its own file, a submodule that
+`from package import *` takes from the package's `__all__`, and a module that a
+`try: import` found only after the cells ran. And some moves go unnoticed: a
+script that keeps its name and runs only one file more, or one less, than it did
+(`python study.py` that becomes `python -m package.study` runs the package's
+`__init__.py`), a task that moves to a file its cells already used, and an
+imported file that is later run where its main block, or its `__name__`, changes
+what the task reads. Use a fresh `working_dir` after editing such code, or after
+moving a project's files about.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
