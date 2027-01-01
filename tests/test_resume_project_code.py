@@ -675,9 +675,8 @@ def test_resume_reuses_legacy_sidecars_without_project_code(project):
 
 
 def _as_stored(record):
-    """A record as a cell's sidecar holds it: not where the task is defined,
-    which only the run's own comparisons read."""
-    return {k: record[k] for k in ("python", "code")}
+    """A record as a cell's sidecar gives it back."""
+    return json.loads(json.dumps(record))
 
 
 def test_a_reused_cell_keeps_its_record_when_this_run_has_none(project, monkeypatch):

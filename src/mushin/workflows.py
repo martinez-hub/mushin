@@ -5672,11 +5672,15 @@ class _TaskRunner:
                     "task code",
                     prior.get("code_hash") is None and kept["code_hash"] is not None,
                 ),
-                # `merge_project_records` keeps the prior's record when it
-                # has one, the very object, so any other is this run's.
+                # `merge_project_records` keeps the prior's entries when it
+                # has any, the very object, so any others are this run's.
                 (
                     "project code",
-                    merged is not None and merged is not prior.get("code_deps"),
+                    isinstance(merged, dict)
+                    and (
+                        not isinstance(prior.get("code_deps"), dict)
+                        or merged.get("code") is not prior["code_deps"].get("code")
+                    ),
                 ),
             )
             if taken

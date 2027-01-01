@@ -3,8 +3,11 @@
 """A resume after the task's file got a new name, or the task moved to another
 file. A cell's record names each file it compared, so under a new name nothing
 of the old record was compared any more: neither what changed with the move nor
-any later edit. And a project module that a script imports only for what the
-import does (it registers the models) was compared by nothing."""
+any later edit. mushin 0.23.3 and 0.23.4 then told by what the files hold
+whether the code was the same, and reused a cell that it had not computed in
+case after case; now a cell runs once more wherever its code has moved. And a
+project module that a script imports only for what the import does (it registers
+the models) was compared by nothing."""
 
 import importlib
 import json
@@ -18,9 +21,11 @@ from pathlib import Path
 import pytest
 
 from mushin._resume import (
+    cell_project_record,
     changed_project_code,
     driver_script_entries,
     joined_project_records,
+    merge_project_records,
     project_fingerprints,
     read_cell_status,
     write_cell_status,
@@ -94,76 +99,113 @@ def code(tmp_path, monkeypatch):
     random.setstate(drawn)  # a file that the test ran may seed it
 
 
-def stored(record):
-    """A record as a cell's JSON file gives it back: the code only."""
-    return json.loads(json.dumps({k: record[k] for k in ("python", "code")}))
+def stored(record, older=False):
+    """A record as a cell's JSON file gives it back; ``older``, as mushin 0.23.4
+    and earlier wrote it, which did not say where the task is defined."""
+    record = json.loads(json.dumps(record))
+    return {k: record[k] for k in ("python", "code")} if older else record
+
+
+def changed(before, now):
+    """What a resume with the record ``now`` says has changed since the record
+    ``before``: something, or nothing, of an older mushin's record too."""
+    found = changed_project_code(stored(before), now)
+    assert bool(changed_project_code(stored(before, older=True), now)) == bool(found)
+    return found
 
 
 def take(code, how, file):
     return code.script(file) if how == "script" else code.module(Path(file).stem)
 
 
+KIND = {"script": "script", "module": "file"}
+
+
 @pytest.mark.parametrize("first", ["script", "module"])
 @pytest.mark.parametrize("then", ["script", "module"])
-def test_a_renamed_file_is_compared_by_what_it_holds(code, first, then):
+def test_a_renamed_file_is_an_edit_once(code, first, then):
+    """Whatever it holds: its cells run again, and are then compared under the
+    new name."""
     code.write("mushin_t_old.py", TASK.format(bias=0))
-    prior = stored(take(code, first, "mushin_t_old.py"))
+    prior = take(code, first, "mushin_t_old.py")
     (code.root / "mushin_t_old.py").unlink()
 
     code.write("mushin_t_new.py", TASK.format(bias=0))
-    same = take(code, then, "mushin_t_new.py")
-    assert changed_project_code(prior, same) == []
+    now = take(code, then, "mushin_t_new.py")
+    new = f"mushin_t_new ({KIND[then]})"
+    assert changed(prior, now) == [f"mushin_t_old ({KIND[first]}), now {new}"]
+    assert changed(now, take(code, then, "mushin_t_new.py")) == []
 
     code.write("mushin_t_new.py", TASK.format(bias=1))
-    (changed,) = changed_project_code(prior, take(code, then, "mushin_t_new.py"))
-    assert changed.startswith("mushin_t_new (")
+    assert changed(now, take(code, then, "mushin_t_new.py")) == [new]
 
 
 @pytest.mark.parametrize("first, then", [("script", "module"), ("module", "script")])
-def test_the_same_file_run_and_imported_is_one_file(code, first, then):
-    """`python study.py`, then a program that imports it, or the reverse. What
-    only the other way reads (the run block's import) is no edit."""
+def test_the_same_file_run_and_imported_are_two_places(code, first, then):
+    """`python study.py`, then a program that imports it, or the reverse: an
+    import runs the whole file, in each worker process, and a script's own lines
+    run in the driver alone."""
     code.write("mushin_t_plots.py", "COLOR = 1\n")
     block = (
         "\n\nif __name__ == '__main__':\n    import mushin_t_plots as p\n    p.COLOR\n"
     )
     code.write("mushin_t_study.py", TASK.format(bias=0) + block)
-    prior = stored(take(code, first, "mushin_t_study.py"))
-    assert changed_project_code(prior, take(code, then, "mushin_t_study.py")) == []
+    prior = take(code, first, "mushin_t_study.py")
+    was, now = (f"mushin_t_study ({KIND[how]})" for how in (first, then))
+    assert changed(prior, take(code, then, "mushin_t_study.py")) == [
+        f"{was}, now {now}"
+    ]
+    assert changed(prior, take(code, first, "mushin_t_study.py")) == []
 
-    code.write("mushin_t_study.py", TASK.format(bias=1) + block)
-    (changed,) = changed_project_code(prior, take(code, then, "mushin_t_study.py"))
-    assert changed.startswith("mushin_t_study (")
 
-
-def test_a_script_run_with_dash_m_is_its_module(code):
+def test_a_script_run_with_dash_m_is_not_its_module(code):
     code.write("mushin_t_pkg/__init__.py", "")
     code.write("mushin_t_pkg/run.py", TASK.format(bias=0))
-    prior = stored(code.module("mushin_t_pkg.run"))
+    prior = code.module("mushin_t_pkg.run")
     ran = code.script("mushin_t_pkg/run.py", package="mushin_t_pkg")
-    assert changed_project_code(prior, ran) == []
+    places = ["mushin_t_pkg.run (file)", "mushin_t_pkg.run (script)"]
+    assert changed(prior, ran) == [", now ".join(places)]
+    assert changed(ran, prior) == [", now ".join(reversed(places))]
     code.write("mushin_t_pkg/run.py", TASK.format(bias=1))
-    ran = code.script("mushin_t_pkg/run.py", package="mushin_t_pkg")
-    assert changed_project_code(prior, ran) == ["run (script)"]
+    now = code.script("mushin_t_pkg/run.py", package="mushin_t_pkg")
+    assert changed(ran, now) == ["run (script)"]
 
 
-def test_a_task_moved_to_another_file_is_an_edit(code):
+@pytest.mark.parametrize("bias", [0, 1])
+def test_a_task_moved_to_another_file_is_an_edit(code, bias):
     code.write("mushin_t_old.py", TASK.format(bias=0))
-    prior = stored(code.script("mushin_t_old.py"))
-    code.write("mushin_t_tasks.py", "OTHER = 1\n\n\n" + TASK.format(bias=1))
-    (changed,) = changed_project_code(prior, code.module("mushin_t_tasks"))
-    assert changed.startswith("mushin_t_tasks (file)")
+    prior = code.script("mushin_t_old.py")
+    code.write("mushin_t_tasks.py", "OTHER = 1\n\n\n" + TASK.format(bias=bias))
+    assert changed(prior, code.module("mushin_t_tasks")) == [
+        "mushin_t_old (script), now mushin_t_tasks (file)"
+    ]
 
 
-def test_a_task_moved_alone_out_of_its_script_is_no_edit(code):
-    """The run block and what only it reads stay behind: they never counted, so
-    the module holds what the script's record has."""
+def test_a_task_moved_to_a_file_that_its_cells_used_is_an_edit(code):
+    """The record holds the file's digest, under its name, as it is now. So
+    what an older mushin recorded does not tell, until the cell is reused."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=1))
+    user = "from mushin_t_tasks import helper\n\n\ndef task(a):\n"
+    code.write("mushin_t_old.py", user + "    return dict(v=helper(a))\n")
+    prior, now = code.module("mushin_t_old"), code.module("mushin_t_tasks")
+    says = ["mushin_t_old (file), now mushin_t_tasks (file)"]
+    assert changed_project_code(stored(prior), now) == says
+    older = stored(prior, older=True)
+    assert changed_project_code(older, now) == []
+    reused = merge_project_records(older, code.module("mushin_t_old"))
+    assert reused["code"] is older["code"]
+    assert changed_project_code(stored(reused), now) == says
+
+
+def test_a_task_moved_alone_out_of_its_script_is_an_edit(code):
+    """The run block and what only it reads stay behind, so the module holds
+    what the script's record has. But an import runs it, in each worker."""
     rest = "import json\n\n\n" + TASK.format(bias=0)
     block = "\n\nif __name__ == '__main__':\n    print(json.dumps(task(1)))\n"
     code.write("mushin_t_old.py", rest + block)
-    prior = stored(code.script("mushin_t_old.py"))
+    prior = code.script("mushin_t_old.py")
     code.write("mushin_t_tasks.py", TASK.format(bias=0))
-    assert changed_project_code(prior, code.module("mushin_t_tasks")) == []
+    assert changed(prior, code.module("mushin_t_tasks"))
 
 
 @pytest.mark.parametrize("first", ["script", "module"])
@@ -179,10 +221,9 @@ def test_a_task_moved_into_a_file_that_holds_more_is_an_edit(code, first, more):
     """An import runs the whole file, so what the task does not name counts
     there, and the record says nothing of it."""
     code.write("mushin_t_old.py", TASK.format(bias=0))
-    prior = stored(take(code, first, "mushin_t_old.py"))
+    prior = take(code, first, "mushin_t_old.py")
     code.write("mushin_t_tasks.py", TASK.format(bias=0) + "\n\n" + more)
-    changed = changed_project_code(prior, code.module("mushin_t_tasks"))
-    assert changed == ["mushin_t_tasks (file), which the cell's record does not name"]
+    assert changed(prior, code.module("mushin_t_tasks"))
 
 
 SEEDED = "import random\n\nrandom.seed({seed})\n\n\n" + TASK.format(bias=0)
@@ -202,18 +243,15 @@ def test_what_did_not_count_in_a_script_counts_once_it_is_imported(code, module)
     """The cells run again once, whatever the module's name: their old record
     could not tell a later edit to it."""
     code.write("mushin_t_old.py", SEEDED.format(seed=0) + RUN)
-    prior = stored(code.script("mushin_t_old.py"))
+    prior = code.script("mushin_t_old.py")
     (code.root / "mushin_t_old.py").unlink()
     file = f"{module.replace('.', '/')}.py"
     code.write(file, SEEDED.format(seed=0))
     moved = code.module(module)
-    (changed,) = changed_project_code(prior, moved)
-    assert changed.startswith(f"{module} (file)")
-    assert changed_project_code(stored(moved), code.module(module)) == []
+    assert changed(prior, moved) == [f"mushin_t_old (script), now {module} (file)"]
+    assert changed(moved, code.module(module)) == []
     code.write(file, SEEDED.format(seed=1))
-    assert changed_project_code(stored(moved), code.module(module)) == [
-        f"{module} (file)"
-    ]
+    assert changed(moved, code.module(module)) == [f"{module} (file)"]
 
 
 NET = "from mushin_t_registry import MODELS, register\n{more}\n\n"
@@ -240,27 +278,22 @@ def test_a_script_and_a_module_that_reach_project_code_differ(code, module, more
     code.write("mushin_t_old.py", study)
     code.write(f"{module}.py", study)
     script, imported = code.script("mushin_t_old.py"), code.module(module)
-    (changed,) = changed_project_code(stored(script), imported)
-    assert changed.startswith(f"{module} (file)")
-    (changed,) = changed_project_code(stored(imported), script)
-    assert changed.startswith("mushin_t_old (script)")
-    # From one module to another, or one script, each ran as the other does.
+    places = ["mushin_t_old (script)", f"{module} (file)"]
+    assert changed(script, imported) == [", now ".join(places)]
+    assert changed(imported, script) == [", now ".join(reversed(places))]
     code.write("mushin_t_last.py", study)
-    last = code.module("mushin_t_last")
-    assert changed_project_code(stored(imported), last) == []
-    last = code.script("mushin_t_last.py")
-    assert changed_project_code(stored(script), last) == []
+    assert changed(imported, code.module("mushin_t_last"))
+    assert changed(script, code.script("mushin_t_last.py"))
 
 
 def test_what_an_imported_file_gains_as_it_becomes_the_script_is_an_edit(code):
     """Also a line that would not count had the file been a script before."""
     task = "CFG = {'scale': 1}\n\n\ndef task(a):\n    return dict(v=CFG['scale'])\n"
     code.write("mushin_t_study.py", task)
-    prior = stored(code.module("mushin_t_study"))
-    assert changed_project_code(prior, code.script("mushin_t_study.py")) == []
-    code.write("mushin_t_study.py", task + "\n\nCFG['scale'] = 10\n")
-    (changed,) = changed_project_code(prior, code.script("mushin_t_study.py"))
-    assert changed == "mushin_t_study (script)"
+    prior = code.module("mushin_t_study")
+    for more in ("", "\n\nCFG['scale'] = 10\n"):
+        code.write("mushin_t_study.py", task + more)
+        assert changed(prior, code.script("mushin_t_study.py"))
 
 
 def test_a_script_whose_helper_file_becomes_the_task_s_file_is_an_edit(code):
@@ -270,51 +303,51 @@ def test_a_script_whose_helper_file_becomes_the_task_s_file_is_an_edit(code):
     script = "from mushin_t_tasks import helper\n\n\n" + TASK.format(bias=0)
     script = script.replace("def helper", "def other")
     code.write("mushin_t_study.py", script)
-    prior = stored(code.script("mushin_t_study.py"))
+    prior = code.script("mushin_t_study.py")
     assert "mushin_t_tasks (file)" in prior["code"]
     code.write("mushin_t_lib/mushin_t_study.py", TASK.format(bias=1))
-    now = code.module("mushin_t_lib.mushin_t_study")
-    assert changed_project_code(prior, now) == [
-        "mushin_t_study (script), which is gone"
-    ]
+    for now in ("mushin_t_lib.mushin_t_study", "mushin_t_tasks"):
+        says = f"mushin_t_study (script), now {now} (file)"
+        assert changed_project_code(stored(prior), code.module(now)) == [says]
+        assert changed(prior, code.module(now))
 
 
 def test_a_main_block_that_counts_is_seen_in_a_renamed_script(code):
     """Without that block the new script holds what the old one did."""
     code.write("mushin_t_old.py", TASK.format(bias=0) + RUN)
-    prior = stored(code.script("mushin_t_old.py"))
+    prior = code.script("mushin_t_old.py")
     block = "\n\nif __name__ == '__main__':\n    BIAS = 10\n"
     code.write("mushin_t_new.py", TASK.format(bias=0) + block)
-    (changed,) = changed_project_code(prior, code.script("mushin_t_new.py"))
-    assert changed.startswith("mushin_t_new (script)")
+    assert changed(prior, code.script("mushin_t_new.py"))
 
 
-@pytest.mark.parametrize(
-    "init, changes", [("", 0), ('"""Tasks."""\n', 0), ("import random\n", 1)]
-)
-def test_a_file_the_task_reaches_only_once_moved_is_compared(code, init, changes):
+@pytest.mark.parametrize("init", ["", '"""Tasks."""\n', "import random\n"])
+def test_a_file_the_task_reaches_only_once_moved_is_compared(code, init):
     """Importing `pkg.tasks` runs `pkg/__init__.py` too, which is in no record
     of the task's old file: no later edit to it would be seen."""
     code.write("mushin_t_old.py", TASK.format(bias=0) + RUN)
-    prior = stored(code.script("mushin_t_old.py"))
+    prior = code.script("mushin_t_old.py")
     code.write("mushin_t_pkg/__init__.py", init)
     code.write("mushin_t_pkg/tasks.py", TASK.format(bias=0))
-    changed = changed_project_code(prior, code.module("mushin_t_pkg.tasks"))
-    assert ("mushin_t_pkg (file)" in changed) == bool(changed) == bool(changes)
+    now = code.module("mushin_t_pkg.tasks")
+    assert changed(prior, now)
+    code.write("mushin_t_pkg/__init__.py", init + "LATER = 1\n")
+    assert changed(now, code.module("mushin_t_pkg.tasks")) == ["mushin_t_pkg (file)"]
 
 
-def test_a_task_moved_into_a_script_is_compared_as_a_script_is(code):
+def test_a_task_moved_into_a_script_is_an_edit(code):
     """What the task does not name there never counts (the run block)."""
     code.write("mushin_t_old.py", TASK.format(bias=0))
-    prior = stored(code.module("mushin_t_old"))
-    block = "\n\nif __name__ == '__main__':\n    print(task(1))\n"
-    for bias, changes in ((0, 0), (1, 1)):
-        code.write("mushin_t_new.py", TASK.format(bias=bias) + block)
+    prior = code.module("mushin_t_old")
+    for bias in (0, 1):
+        code.write("mushin_t_new.py", TASK.format(bias=bias) + RUN)
         now = code.script("mushin_t_new.py")
-        assert len(changed_project_code(prior, now)) == changes
+        assert changed(prior, now)
+        code.write("mushin_t_new.py", TASK.format(bias=bias) + RUN + "    print(1)\n")
+        assert changed(now, code.script("mushin_t_new.py")) == []
 
 
-def test_a_renamed_package_is_compared_file_by_file(code):
+def test_a_renamed_package_is_an_edit(code):
     """Its files import each other by relative names, so none of them changes
     with the package's name."""
     task = "from .model import f\n\n\ndef task(a):\n    return dict(v=f(a))\n"
@@ -325,18 +358,19 @@ def test_a_renamed_package_is_compared_file_by_file(code):
         code.write(f"{name}/model.py", f"def f(a):\n    return {scale} * a\n")
         return code.module(f"{name}.tasks")
 
-    prior = stored(package("mushin_t_one", 2))
-    assert changed_project_code(prior, package("mushin_t_two", 2)) == []
-    assert changed_project_code(prior, package("mushin_t_two", 3)) == [
-        "mushin_t_two.model (file)"
-    ]
+    prior = package("mushin_t_one", 2)
+    says = ["mushin_t_one.tasks (file), now mushin_t_two.tasks (file)"]
+    now = package("mushin_t_two", 2)
+    assert changed(prior, now) == changed(prior, package("mushin_t_two", 3)) == says
+    assert changed(now, package("mushin_t_two", 2)) == []
+    assert changed(now, package("mushin_t_two", 3)) == ["mushin_t_two.model (file)"]
 
 
 @pytest.mark.parametrize("how", ["module", "script"])
 def test_a_renamed_package_whose_files_lost_their_code_is_an_edit(code, how):
-    """Each file is matched with one that is gone, both ways: a file that was
-    emptied, or is not there, ran for the old cells. So it is where the script
-    has one name in both (`python -m one.run`, then `python -m two.run`)."""
+    """A file that was emptied, or is not there, ran for the old cells. So it is
+    where the script has one name in both (`python -m one.run`, then
+    `python -m two.run`)."""
     setup = "import mushin_t_cfg\n\nmushin_t_cfg.SCALE = 10\n"
     code.write("mushin_t_cfg.py", "SCALE = 1\n")
     full = {
@@ -354,33 +388,33 @@ def test_a_renamed_package_whose_files_lost_their_code_is_an_edit(code, how):
             return code.module(f"{name}.run")
         return code.script(f"{name}/run.py", package=name)
 
-    prior = stored(package("mushin_t_one"))
-    assert changed_project_code(prior, package("mushin_t_two")) == []
+    prior = package("mushin_t_one")
+    now = package("mushin_t_two")
+    kind = "file" if how == "module" else "script"
+    assert changed(prior, now) == [
+        f"mushin_t_one.run ({kind}), now mushin_t_two.run ({kind})"
+    ]
+    assert changed(now, package("mushin_t_two")) == []
     for file in ("__init__.py", "setup.py"):
-        changed = changed_project_code(prior, package("mushin_t_two", **{file: ""}))
-        assert changed, file
+        emptied = package("mushin_t_two", **{file: ""})
+        assert changed(prior, emptied) and changed(now, emptied), file
     edited = package("mushin_t_two", **{"model.py": "def f(a):\n    return 3 * a\n"})
-    assert changed_project_code(prior, edited)
+    assert changed(prior, edited) and changed(now, edited)
 
     # The one edit: a file whose code another file of its folder does not hold.
     del full["setup.py"]
     full["run.py"] = full["run.py"].replace("from . import setup as _setup\n", "")
     for was, now in ((setup, ""), ("", setup)):
-        prior = stored(package("mushin_t_three", **{"__init__.py": was}))
-        same = package("mushin_t_four", **{"__init__.py": was})
-        assert changed_project_code(prior, same) == []
-        changed = changed_project_code(
-            prior, package("mushin_t_four", **{"__init__.py": now})
-        )
-        assert (
-            "mushin_t_four (file)" if now else "mushin_t_three (file), which is gone"
-        ) in changed
+        prior = package("mushin_t_three", **{"__init__.py": was})
+        for init in (was, now):
+            assert changed(prior, package("mushin_t_four", **{"__init__.py": init}))
 
 
 @pytest.mark.parametrize("how", ["module", "script"])
-def test_a_second_rename_hands_on_what_the_first_did(code, how):
-    """A cell that failed twice, under two names of its file, records both
-    (`joined_project_records`): two old files for each one there is now."""
+def test_a_cell_that_failed_under_two_names_goes_on_under_the_last(code, how):
+    """mushin 0.23.4 took a renamed file for the same one and recorded both of
+    its names (`joined_project_records`), for a cell that failed under each: the
+    checkpoint is of the code that is there now. Under a third name it is not."""
 
     def package(name):
         code.write(f"{name}/__init__.py", "")
@@ -391,24 +425,41 @@ def test_a_second_rename_hands_on_what_the_first_did(code, how):
             return code.module(f"{name}.run")
         return code.script(f"{name}/run.py", package=name)
 
-    first, second = stored(package("mushin_t_one")), package("mushin_t_two")
-    assert changed_project_code(first, second) == []
-    both = stored(joined_project_records(first, second))
-    assert changed_project_code(both, package("mushin_t_three")) == []
+    first, second = (
+        stored(package(name), older=True) for name in ("mushin_t_one", "mushin_t_two")
+    )
+    both = joined_project_records(first, second)
+    assert both["code"].keys() == first["code"].keys() | second["code"].keys()
+    now = package("mushin_t_two")
+    assert changed_project_code(both, now) == []
+    assert changed_project_code(stored(joined_project_records(both, now)), now) == []
+    assert changed_project_code(both, package("mushin_t_three"))
 
 
-def test_a_script_run_by_its_path_or_as_a_module_is_one_file(code, monkeypatch):
-    """`python pkg/run.py`, then `python -m pkg.run`, by turns: nothing moved,
-    and a package's `__init__.py` that only the second runs is no edit, as no
-    file is that only one of two runs imports."""
+def test_a_script_that_failed_under_two_names_goes_on_under_the_last(code):
+    records = {}
+    for name in ("mushin_t_one", "mushin_t_two", "mushin_t_three"):
+        code.write(f"{name}.py", TASK.format(bias=0))
+        records[name] = code.script(f"{name}.py")
+    first, second, third = records.values()
+    both = joined_project_records(stored(first, older=True), stored(second, older=True))
+    assert changed_project_code(both, second) == []
+    assert changed_project_code(both, third)
+
+
+@pytest.mark.parametrize("model", [True, False])
+def test_a_script_run_by_its_path_or_as_a_module_is_in_two_places(
+    code, monkeypatch, model
+):
+    """`python pkg/run.py`, then `python -m pkg.run`: the second runs the
+    package's `__init__.py`, and its files have other names, so a cell reused
+    from one under the other would not be compared with any of them again."""
     code.write("mushin_t_pkg/__init__.py", "__version__ = '1'\n")
     code.write("mushin_t_pkg/mushin_t_model.py", "def f(a):\n    return 2 * a\n")
-    code.write(
-        "mushin_t_pkg/run.py",
-        "try:\n    from .mushin_t_model import f\nexcept ImportError:\n"
-        "    from mushin_t_model import f\n\n\n"
-        "def task(a):\n    return dict(v=f(a))\n",
-    )
+    either = "try:\n    from .mushin_t_model import f\nexcept ImportError:\n"
+    either += "    from mushin_t_model import f\n\n\n"
+    task = either if model else "f = int\n\n\n"
+    code.write("mushin_t_pkg/run.py", task + "def task(a):\n    return dict(v=f(a))\n")
     with monkeypatch.context() as patch:  # as `python pkg/run.py` has it
         patch.syspath_prepend(str(code.root / "mushin_t_pkg"))
         path = code.script("mushin_t_pkg/run.py")
@@ -416,8 +467,13 @@ def test_a_script_run_by_its_path_or_as_a_module_is_one_file(code, monkeypatch):
     dashed = code.script("mushin_t_pkg/run.py", package="mushin_t_pkg")
     assert "mushin_t_pkg (file)" in dashed["code"]
     assert "mushin_t_model (file)" not in dashed["code"]
-    assert changed_project_code(stored(path), dashed) == []
-    assert changed_project_code(stored(dashed), path) == []
+    places = ["run (script)", "mushin_t_pkg.run (script)"]
+    assert changed(path, dashed) == [", now ".join(places)]
+    back = [", now ".join(reversed(places))]
+    assert changed_project_code(stored(dashed), path) == back
+    # An older record names the package's files, and the script alone as it is
+    # run by its path: nothing to miss there.
+    assert bool(changed_project_code(stored(dashed, older=True), path)) == model
 
 
 @pytest.mark.parametrize("more", ["", "import mushin_t_twin\n\n"])
@@ -427,10 +483,40 @@ def test_a_task_moved_out_of_a_package_that_ran_code_is_an_edit(code, more):
     code.write("mushin_t_twin.py", seed)
     code.write("mushin_t_one/__init__.py", seed)
     code.write("mushin_t_one/tasks.py", more + TASK.format(bias=0))
-    prior = stored(code.module("mushin_t_one.tasks"))
+    prior = code.module("mushin_t_one.tasks")
     code.write("mushin_t_tasks.py", more + TASK.format(bias=0))
-    assert changed_project_code(prior, code.module("mushin_t_tasks")) == [
-        "mushin_t_one (file), which is gone"
+    assert changed(prior, code.module("mushin_t_tasks")) == [
+        "mushin_t_one.tasks (file), now mushin_t_tasks (file)"
+    ]
+
+
+def test_a_root_that_comes_or_goes_is_an_edit(code):
+    """A `pre_task` from another file, and what a partial binds."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    code.write("mushin_t_prep.py", "def seed(a):\n    pass\n")
+    task = code.module("mushin_t_tasks")
+    with_pre = project_fingerprints(
+        importlib.import_module("mushin_t_tasks").task,
+        importlib.import_module("mushin_t_prep").seed,
+    )
+    assert changed(with_pre, with_pre) == []
+    name = "mushin_t_prep (file)"
+    assert changed(task, with_pre) == [f"{name}, which the cell's record does not name"]
+    assert changed_project_code(stored(with_pre), task) == [
+        f"{name}, no longer where the run's functions are"
+    ]
+
+
+def test_the_same_file_under_its_name_in_another_folder_is_no_move(code):
+    """A place is a name: a project can be somewhere else (another checkout, a
+    cluster's copy), and all of it is compared under the names it had."""
+    code.write("mushin_t_study.py", TASK.format(bias=0))
+    prior = code.script("mushin_t_study.py")
+    code.write("mushin_t_lib/mushin_t_study.py", TASK.format(bias=0))
+    assert changed(prior, code.script("mushin_t_lib/mushin_t_study.py")) == []
+    code.write("mushin_t_lib/mushin_t_study.py", TASK.format(bias=1))
+    assert changed(prior, code.script("mushin_t_lib/mushin_t_study.py")) == [
+        "mushin_t_study (script)"
     ]
 
 
@@ -440,12 +526,16 @@ def test_a_damaged_record_is_no_reason_to_stop(code, tmp_path):
     code.write("mushin_t_tasks.py", TASK.format(bias=0))
     now = code.module("mushin_t_tasks")
     for value in (["x"], {"x": 1}, None, 3):
-        changed = changed_project_code({"code": {"old (file)": value}}, now)
-        assert changed == [
-            "mushin_t_tasks (file), which the cell's record does not name"
-        ]
+        found = changed_project_code({"code": {"old (file)": value}}, now)
+        assert found == ["mushin_t_tasks (file), which the cell's record does not name"]
         same = changed_project_code({"code": {"mushin_t_tasks (file)": value}}, now)
         assert "mushin_t_tasks (file)" in same
+        # Places that are none are an older record's; a package that is none
+        # is another place.
+        damaged = {**stored(now), "places": value}
+        assert bool(changed_project_code(damaged, now)) == isinstance(value, dict)
+        damaged["places"] = {"mushin_t_tasks (file)": value}
+        assert bool(changed_project_code(damaged, now)) == bool(value)
     for deps in ("garbled", ["x"], 3):
         write_cell_status(
             tmp_path, status="completed", combo={}, attempt=1, code_deps=deps
@@ -456,22 +546,53 @@ def test_a_damaged_record_is_no_reason_to_stop(code, tmp_path):
 def test_a_module_only_one_run_imported_is_no_edit(code):
     """The files of a task that did not move are compared as before (#345)."""
     code.write("mushin_t_old.py", TASK.format(bias=0))
-    record = code.module("mushin_t_old")
-    more = {**record["code"], "mushin_t_lazy (file)": "0"}
-    assert changed_project_code(stored(record), {**record, "code": more}) == []
-    assert changed_project_code({"code": more}, record) == []
+    for how in ("module", "script"):
+        record = take(code, how, "mushin_t_old.py")
+        more = {**record, "code": {**record["code"], "mushin_t_lazy (file)": "0"}}
+        assert changed(record, more) == changed(more, record) == []
 
 
-def test_a_target_in_a_renamed_script_is_compared(code):
-    prior = {"code": {"tasks (file)": "1", "run:Net (script)": "2"}}
-    for digest, changed in (("2", []), ("3", ["run2:Net (script)"])):
-        now = {"code": {"tasks (file)": "1", "run2:Net (script)": digest}}
-        assert changed_project_code(prior, now) == changed
+def test_a_target_in_a_renamed_script_is_an_edit(code, monkeypatch):
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    code.forget()
+    task = importlib.import_module("mushin_t_tasks").task
+    runs = iter(range(99))
+
+    def record(script, target="Net", package=None, scale=1):
+        """A cell's, whose config names a class of the driver script."""
+        main = types.ModuleType("__main__")
+        path = code.root / f"{script}.py"
+        path.write_text(f"class {target}:\n    scale = {scale}\n")
+        main.__file__, main.__package__ = str(path), package
+        exec(compile(path.read_bytes(), str(path), "exec"), vars(main))
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "__main__", main)
+            return cell_project_record(
+                f"mushin_t_{next(runs)}",
+                (task,),
+                (),
+                {"net": {"_target_": f"__main__.{target}"}},
+            )
+
+    prior = record("mushin_t_run")
+    assert "mushin_t_run:Net (script)" in prior["code"]
+    assert changed(prior, record("mushin_t_run")) == []
+    assert changed(prior, record("mushin_t_run", scale=2)) == [
+        "mushin_t_run:Net (script)"
+    ]
+    for scale in (1, 2):
+        assert changed(prior, record("mushin_t_run2", scale=scale)) == [
+            "mushin_t_run:Net (script), now mushin_t_run2:Net (script)"
+        ]
+    dashed = record("mushin_t_run", package="mushin_t_pkg")
+    assert changed_project_code(stored(prior), dashed) == [
+        "mushin_t_run:Net (script), now mushin_t_pkg.mushin_t_run:Net (script)"
+    ]
     # Another class of the script is no counterpart, and nor is none: a job
     # cannot read the driver's script.
-    now = {"code": {"tasks (file)": "1", "run2:Head (script)": "3"}}
-    assert changed_project_code(prior, now) == []
-    assert changed_project_code({"code": {"tasks (file)": "1"}}, now) == []
+    assert changed(prior, record("mushin_t_run2", target="Head")) == []
+    assert changed(prior, code.module("mushin_t_tasks")) == []
+    assert changed(code.module("mushin_t_tasks"), prior) == []
 
 
 REGISTRY = (
@@ -498,7 +619,7 @@ def test_a_module_a_script_imports_for_its_effect_is_compared(code, more):
     code.write("mushin_t_registry.py", REGISTRY)
     code.write("mushin_t_models.py", MODELS.format(scale=2))
     code.write("mushin_t_study.py", STUDY.format(more=more))
-    prior = stored(code.script("mushin_t_study.py"))
+    prior = code.script("mushin_t_study.py")
     assert changed_project_code(prior, code.script("mushin_t_study.py")) == []
 
     code.write("mushin_t_models.py", MODELS.format(scale=3))
@@ -582,15 +703,17 @@ def test_a_task_moved_from_a_notebook_to_a_module_is_an_edit(code):
     kernel = Kernel()
     try:
         kernel.run(source)
-        prior = stored(project_fingerprints(kernel.ns["task"]))
+        prior = project_fingerprints(kernel.ns["task"])
         now = project_fingerprints(kernel.ns["task"])
     finally:
         kernel.close()
     assert sorted(prior["code"]) == ["helper (notebook)", "task (notebook)"]
-    assert changed_project_code(prior, now) == []
+    assert changed(prior, now) == []
     code.write("mushin_t_tasks.py", source)
-    changed = changed_project_code(prior, code.module("mushin_t_tasks"))
-    assert changed == ["mushin_t_tasks (file), which the cell's record does not name"]
+    module = code.module("mushin_t_tasks")
+    places = ["task (notebook)", "mushin_t_tasks (file)"]
+    assert changed(prior, module) == [", now ".join(places)]
+    assert changed(module, prior) == [", now ".join(reversed(places))]
 
 
 SWEEP = """
@@ -648,28 +771,52 @@ def sweep(tmp_path):
 
 
 def test_a_sweep_whose_script_got_a_new_name(tmp_path, sweep):
-    """Renamed, it goes on where it was; edited after that, it computes again,
-    where it returned the old values."""
+    """Its cells run again once, and are then reused, until an edit."""
     assert sweep("first.py", 0)[:2] == (["1", "2"], ["-", "-"])
+    values, computed, said = sweep("second.py", 0)
+    assert (values, computed) == (["1", "2"], ["-", "-"])
+    assert "code the task reaches (first (script), now second (script))" in said
     assert sweep("second.py", 0)[:2] == (["1", "2"], [])
     values, computed, said = sweep("second.py", 10)
     assert (values, computed) == (["11", "12"], ["-", "-"])
-    assert "code the task reaches (second (script)" in said
+    assert "code the task reaches (second (script))" in said
+
+
+def test_a_sweep_that_an_older_mushin_recorded(tmp_path, sweep):
+    """Its cells are reused without a word, and then seen to move. So is where
+    they are defined, which the older record does not say."""
+    assert sweep("first.py", 0)[1] == ["-", "-"]
+    records = list((tmp_path / "wd").rglob("mushin_cell_status.json"))
+    assert len(records) == 2
+    for path in records:
+        status = json.loads(path.read_text())
+        assert status["code_deps"].pop("places") == {"first (script)": None}
+        path.write_text(json.dumps(status))
+    values, computed, said = sweep("first.py", 0)
+    assert (values, computed) == (["1", "2"], [])
+    assert "resume:" not in said
+    for path in records:
+        status = json.loads(path.read_text())
+        assert status["code_deps"]["places"] == {"first (script)": None}
+    assert sweep("second.py", 0)[1] == ["-", "-"]
 
 
 def test_a_checkpoint_after_the_script_got_a_new_name(sweep):
-    """It is handed on while the script is the same, and not once edited."""
+    """It is handed on while the script has its name and code."""
     sweep("first.py", 0, fails=True)
+    _, handed, said = sweep("second.py", 0, fails=True)
+    assert handed == ["-", "-"]
+    assert "(first (script), now second (script)) changed since an earlier run" in said
     assert sweep("second.py", 0, fails=True)[1] == ["0", "0"]
-    values, handed, said = sweep("third.py", 10)
+    values, handed, said = sweep("second.py", 10)
     assert (values, handed) == (["11", "12"], ["-", "-"])
-    assert "third (script)" in said
+    assert "second (script)" in said
 
 
 def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
     """An entry's key holds the names of the files, so under a new name the
-    cells are computed again. And no file keeps where the task is defined,
-    which is another path on another machine."""
+    cells are computed again. And what a file keeps of where the task is
+    defined is a name, not a path, which another machine has elsewhere."""
     cache = {"cache_dir": str(tmp_path / "cache")}
     assert sweep("first.py", 0, **cache)[1] == ["-", "-"]
     assert sweep("first.py", 0, **cache, working_dir=str(tmp_path / "2"))[1] == []
@@ -677,11 +824,13 @@ def test_cache_dir_after_the_script_got_a_new_name(tmp_path, sweep):
     assert again[:2] == (["1", "2"], ["-", "-"])
     written = [p for p in tmp_path.rglob("*.json") if p.is_file()]
     assert any("cache" in p.parts for p in written)
+    places = set()
     for path in written:
-        assert '"roots"' not in path.read_text(), path
         status = json.loads(path.read_text())
         if path.name == "mushin_cell_status.json":
-            assert set(status["code_deps"]) == {"python", "code"}
+            assert set(status["code_deps"]) == {"python", "code", "places"}
+            places |= set(status["code_deps"]["places"].items())
+    assert places == {("first (script)", None), ("second (script)", None)}
 
 
 def test_a_moved_task_resumes_to_what_a_fresh_run_computes(tmp_path):
