@@ -344,7 +344,7 @@ rules that applies decides:
    `score` key twice, one whose `score` is not one number.
 2. **Labels.** A label is `score` not preceded by a letter or digit
    (`final_score:` counts; `subscore:` does not), then optional `*`, `_` or
-   `` ` `` marks and blanks, then `:`, `=`, or their fullwidth forms `：`, `＝`
+   `` ` `` marks and blanks, then `:` or `=`
    (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8` read 0.8). Its value,
    after whitespace, is a number by the grammar, optionally wrapped once in
    `()`, `[]`, quotes (straight or curly) or the same run of marks on both
@@ -370,15 +370,20 @@ rules that applies decides:
    `1. The answer...`).
 5. **Anything else is refused**, with a message that gives these formats.
 
-A **number** is an optional sign (`+`, `-`, `−`), digits with an optional
+Outside a JSON reply's own syntax, a full-width character (`：`, `．`, `，`), a
+minus sign (`−`), and an ideographic or Arabic comma, semicolon, percent sign or
+decimal separator (`、`, `٪`, `٫`) read as the ASCII character they stand for:
+`score：０．８` reads 0.8, and `score: 0.5， 0.6` is refused as `score: 0.5, 0.6` is.
+
+A **number** is an optional sign (`+`, `-`), digits with an optional
 point or a point then digits (`0.8`, `.5`, `1.`; any script's decimal digits,
-`０.８`, `٠.٨`), and an optional exponent (`1e-3`), then optionally `/N`, `%`
+`٠.٨`), and an optional exponent (`1e-3`), then optionally `/N`, `%`
 or `out of N`, blanks allowed around each (`8/10`, `8 / 10`, `80%`,
 `80 percent`, `8 out of 10`), which is divided out. It is read exactly, never
 in part: it is refused when it runs on, that is when it is followed
 
 - by characters other than whitespace and then a digit (`0,8`, `0.5.3`,
-  `8/10/2`, `1_000`, a superscript: `0.9²`);
+  `8/10/2`, `1_000`, a superscript or a fraction: `0.9²`, `1½`);
 - by an `e` and a sign or a digit, blanks before it or not (`1e-`, `0.8 E5`);
 - by blanks and a number (`0.5 0.9`, `1 000`);
 - by a range: a dash, `to` or `or` and a number (`0.8 - 0.9`, `0.7 to 0.8`),
