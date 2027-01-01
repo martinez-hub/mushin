@@ -8,8 +8,8 @@ A class declares the grid and the result, `benchmark` calls `train`, and `collec
 returns the dataset.
 - **`cache_samples=True`**: CACHING: "both are off by default. Turning the right one on is the difference between a sweep that
   resumes after a crash and one that starts from zero every time". It writes one entry "as each sample finishes".
-- **`catch=Exception`**: by default the sweep stops at the first failure (ran). The option is described only in
-  its docstring (`bench_cfg.py:205`): "Exception types a single sample may raise without aborting the sweep."
+- **`catch=Exception`**: by default the sweep stops at the first failure (ran). The option is described in its
+  docstring (`bench_cfg.py:205`) and the changelog, not in the three documents: "Exception types a single sample may raise without aborting the sweep."
 - **`sample_values=`** gives an axis its exact values; it is in the docstring of `IntSweep`.
 - **`squeeze("repeat")`**: every dataset has an axis for repeats, here of one.
 - xarray 2026.9.0, not the 2026.12.0 of the other tools: this version allows no newer one.
@@ -27,11 +27,13 @@ returns the dataset.
 - **parallel**: 4 at one time with `executor=bn.Executors.MULTIPROCESSING`.
 
 ## More than the probes
-Plots and reports chosen by the types of the inputs, repeats, results over time, and `bencher ab`, which runs a benchmark on two
-commits and compares them.
+Plots and reports chosen by the types of the inputs, repeats, results over time, and `bencher ab`, which runs a benchmark on an
+earlier commit and on the working tree and compares them.
 - **Statistics**: `bn.compare_results(base, candidate)` compares two results, in memory or saved, and gives the
-  mean difference with a bootstrapped 95% confidence interval and a verdict (ran). Its module of tests
-  (`evidence_stats.py`) has Mann-Whitney, Wilcoxon and Holm too.
+  mean difference with a bootstrapped 95% confidence interval and a verdict (ran). `bencher compare BASE CAND --report DIR`
+  tests two saved results: a t-test, or a bootstrap from ten samples a side, with Holm or Benjamini-Hochberg, and
+  Mann-Whitney or Wilcoxon as a check (`docs/statistical_evidence.md`). Ran on the two methods, with the seeds as
+  repeats (`BenchResult.from_dataframe`); with the seeds as an axis, as in our script, it finds nothing to test.
 - **SLURM**: not named in the three documents. There is an executor for SCOOP, a package that can start
   workers on several machines; we did not try it.
 

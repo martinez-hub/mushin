@@ -11,6 +11,7 @@
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
   "by_hand": [],
   "records_commit": "option",
+  "commit note": "BENCHER_SOURCE_REVISION=$(git rev-parse HEAD) in the environment, or bn.execution_context(source_revision=...)",
   "slurm": "no",
   "slurm source": "https://raw.githubusercontent.com/blooop/bencher/main/docs/how_to_use_bencher.md"
 }

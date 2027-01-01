@@ -462,7 +462,7 @@ results after either edit, and it stops at a failure and records nothing about i
 finished cells and go on after a failure. None of this is new in \mushin{}. Nor is its script the
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
 \JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. Unlike these six, \mushin{} noticed both edits. It also records the Git commit and
-compares the methods with statistical tests. bencher can record the commit too, and compares two results with a confidence interval; in the other five we found neither. Krum does notice both edits and record the commit. It even computes again when an installed package changes,
+compares the methods with statistical tests. bencher can record the commit too, and has statistical tests for comparing two saved results; in the other five we found neither. Krum does notice both edits and record the commit. It even computes again when an installed package changes,
 which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
 
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools whose own skipping we used,
@@ -482,8 +482,7 @@ another value after importing the module, the others noticed and \mushin{} retur
 never while a result was being saved, so the table does not say
 which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
 moments. signac-flow is no longer maintained; we did not run its successor, row.
-machinable too has statistical
-tests, and so does MLflow, for language models. No developer of another tool has checked its script. A
+bencher, machinable and, for language models, MLflow also have statistical tests. No developer of another tool has checked its script. A
 file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says; the versions are in \code{paper/results/comparison}.
 
 \section{What it costs, and whether it recovers}
