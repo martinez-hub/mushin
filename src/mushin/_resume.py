@@ -3706,6 +3706,10 @@ ROOT_PLACES = "<root places>"
 ROOT_ROLES = ("task", "pre_task")
 TARGET_ROLE = "_target_"
 
+#: The name there of the list of packages that are folders without an
+#: ``__init__.py`` (`_plain_folders`).
+FOLDERS = "folders"
+
 #: IPython's own names in a kernel's namespace (its input and output history
 #: and helpers): they change with every cell and are never the task's code.
 _IPYTHON_NAME = re.compile(
@@ -6470,24 +6474,41 @@ def driver_script_entries(roots) -> dict:
         return {}
 
 
+def _plain_folders(modules) -> list[str]:
+    """The packages that the project modules ``modules`` are in, at any depth,
+    which are folders without an ``__init__.py``. Such a package has no entry, and
+    nor has one whose file the record left out (a bound, a file that cannot be
+    read), so only this tells that it has gained one since (`_moved_code`)."""
+    packages = {
+        ".".join(parts[:depth])
+        for parts in (module.split(".") for module in modules)
+        for depth in range(1, len(parts))
+    }
+    return sorted(package for package in packages if _find_file(package) is None)
+
+
 def _script_entries(
     scripts: dict, code: dict[str, str], seeds: list[str], given: dict
-) -> None:
+) -> list[str]:
     """The entry for each driver script a root or a target is defined in, and the
     project modules its counted code imports: every one the driver took
     (``given``), also where this process, a worker, cannot tell that a root is
-    from there, else this process's own."""
+    from there, else this process's own. Returns the names, as modules, of those
+    that run as part of a package."""
     taken = {file: entry for file, entry in given.items() if file.endswith(".py")}
     for file, (namespace, names, objects) in scripts.items():
         if file not in taken:
             digest, imports = _script_entry(file, namespace, names, objects)
             taken[file] = (digest, imports, _script_package(namespace))
+    modules = []
     for file, (digest, imports, package) in taken.items():
         code[f"{Path(file).stem} (script)"] = digest
         if package:
             # `python -m pkg.run` runs `pkg/__init__.py` before the script.
             seeds.append(package)
+            modules.append(f"{package}.{Path(file).stem}")
         seeds.extend(_resolved(imports, "__main__", False, package=package))
+    return modules
 
 
 def _target_entries(path: str, seeds: list[str], scripts: dict) -> None:
@@ -6564,10 +6585,10 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
     (see ``driver_script_entries``; None where this process is the driver);
     raises when it cannot be taken.
 
-    ``places`` says where the roots are defined (`_root_places`). Only the driver
-    can tell: where its entries do not say (they could not be taken, or an
-    earlier mushin's driver pickled the runner), the record has no places, as
-    that mushin's had none."""
+    ``places`` says where the roots are defined (`_root_places`), and which
+    packages are `FOLDERS`. Only the driver can tell the first: where its entries
+    do not say (they could not be taken, or an earlier mushin's driver pickled the
+    runner), the record has no places, as that mushin's had none."""
     import sys
 
     code: dict[str, str] = {}
@@ -6580,7 +6601,7 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
             _root_entries(root, seeds, scripts, notebooks)
     for target in targets:
         _target_entries(target, seeds, scripts)
-    _script_entries(scripts, code, seeds, given)
+    packaged = _script_entries(scripts, code, seeds, given)
     if notebooks or NOTEBOOK_ENTRIES in given:
         notebook = given.get(NOTEBOOK_ENTRIES)
         modules, later = given.get(NOTEBOOK_MODULES), given.get(NOTEBOOK_LATER_MODULES)
@@ -6630,7 +6651,9 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
     }
     places = _root_places(roots) if scripts_given is None else given.get(ROOT_PLACES)
     if isinstance(places, dict):
-        record["places"] = places
+        files = [k.removesuffix(" (file)") for k in code if k.endswith(" (file)")]
+        folders = _plain_folders([*packaged, *files])
+        record["places"] = {**places, FOLDERS: folders} if folders else places
     return record
 
 
@@ -6696,10 +6719,10 @@ _ROOT_RECORDS: dict[str, dict | None] = {}
 _ROOT_RECORDS_MAX = 64
 
 
-#: Each ``_target_``'s entries and places per (run token, target), in this
+#: Each ``_target_``'s entries, places and folders per (run token, target), in this
 #: process: every cell of a sweep that names the same classes shares them.
 #: Bounded like the roots' records.
-_TARGET_RECORDS: dict[tuple[str, str], tuple[dict, list]] = {}
+_TARGET_RECORDS: dict[tuple[str, str], tuple[dict, list, list]] = {}
 _TARGET_RECORDS_MAX = 4096
 
 
@@ -6728,14 +6751,16 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
     targets = _config_targets(cfg) if cfg is not None else []
     if not targets:
         return base
-    code, placed = dict(base["code"]), []
+    code, placed, folders = dict(base["code"]), [], set()
     for target in targets:
         taken = _TARGET_RECORDS.get((token, target))
         if taken is None:
             entries: dict = {}
             theirs: list = []
+            plain: list = []
             try:
                 record = _record((), [target])
+                plain = record["places"].get(FOLDERS, [])
                 parts = target.split(".")
                 for key, v in record["code"].items():
                     k = key
@@ -6752,16 +6777,19 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
                             main = _module_attr(sys.modules["__main__"], "__dict__")
                             theirs.append([k, parts[1], _script_package(main)])
             except Exception as error:  # noqa: BLE001 - the roots' record stands; warned
-                entries, theirs = {}, []
+                entries, theirs, plain = {}, [], []
                 _warn_target_unrecorded(target, error)
             while len(_TARGET_RECORDS) >= _TARGET_RECORDS_MAX:
                 _TARGET_RECORDS.pop(next(iter(_TARGET_RECORDS)))
-            taken = _TARGET_RECORDS[(token, target)] = (entries, theirs)
+            taken = _TARGET_RECORDS[(token, target)] = (entries, theirs, plain)
         code.update(taken[0])
         placed += taken[1]
+        folders.update(taken[2])
     record = {**base, "code": code}
-    if placed and "places" in base:
-        record["places"] = {**base["places"], TARGET_ROLE: placed}
+    if "places" in base:
+        folders.update(base["places"].get(FOLDERS, []))
+        more = {TARGET_ROLE: placed, FOLDERS: sorted(folders)}
+        record["places"] = base["places"] | {k: v for k, v in more.items() if v}
     return record
 
 
@@ -6847,6 +6875,28 @@ def _moved(old: list, new: list) -> str | None:
     return f"{gone}, no longer where the run's functions are" if gone else None
 
 
+def _changed_folders(prior: dict, current: dict) -> list[str]:
+    """What `_moved_code` says of the packages that gained or lost their
+    ``__init__.py`` between the two records: one that is a plain folder in either
+    (`_plain_folders`) and has an entry in the other. Importing what is in it runs
+    that file, or ran it. One without code is as good as none."""
+    import ast
+
+    empty = _short_hash(_canonical_dump(ast.Module(body=[], type_ignores=[])).encode())
+    changed = []
+    for one, other, says in (
+        (prior, current, "which the cell's record does not name"),
+        (current, prior, "which is no longer there"),
+    ):
+        places = one.get("places")
+        folders = places.get(FOLDERS) if isinstance(places, dict) else None
+        for folder in folders if isinstance(folders, list) else []:
+            entry = f"{folder} (file)"
+            if other["code"].get(entry, empty) != empty:
+                changed.append(f"{entry}, {says}")
+    return changed
+
+
 def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
     """`_moved_code` where the cell's record says no places (mushin 0.23.4 and
     earlier): by the entries ``held`` that it has.
@@ -6895,7 +6945,8 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
     it in: the task, ``pre_task`` and what either wraps or a partial binds (a
     file that got a new name, a function moved to another file, a script that is
     imported now or the reverse, or that is run as part of another package or of
-    none), and a ``_target_`` class of the driver script under a new script name.
+    none), a ``_target_`` class of the driver script under a new script name, and a
+    package that gained or lost its ``__init__.py`` (`_changed_folders`).
 
     An entry names its file, so what moved is under no name both records have,
     and a digest cannot tell whether it computes the same. A script's covers
@@ -6931,6 +6982,7 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
                 or "its functions, now wrapped in another order"
             )
             changed.append(says if role == "task" else f"{role}: {says}")
+    changed += _changed_folders(prior, current)
     # A `_target_` only counts where both records have one of its name: a
     # worker process cannot read the driver script's.
     for entry, name in _placed(current, TARGET_ROLE, package=not unplaced):

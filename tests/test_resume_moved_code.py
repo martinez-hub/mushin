@@ -9,6 +9,7 @@ case after case; now a cell runs once more wherever its code has moved. And a
 project module that a script imports only for what the import does (it registers
 the models) was compared by nothing."""
 
+import copy
 import functools
 import importlib
 import json
@@ -61,8 +62,11 @@ def code(tmp_path, monkeypatch):
         @staticmethod
         def forget():
             for name in set(sys.modules) - before:
-                file = getattr(sys.modules[name], "__file__", None)
-                if file and tmp_path in Path(file).parents:
+                # A package that is a folder alone has no file, but a path.
+                module = sys.modules[name]
+                file = getattr(module, "__file__", None)
+                paths = [file] if file else list(getattr(module, "__path__", []))
+                if any(tmp_path in Path(path).parents for path in paths):
                     del sys.modules[name]
 
         @classmethod
@@ -690,6 +694,24 @@ def test_a_class_of_a_notebook_is_recorded_alike_in_every_process(
     assert changed_project_code(stored(records[1]), records[1]) == []
 
 
+def test_a_record_leaves_what_the_driver_took_as_it_was(code):
+    """Every cell of a worker process reads the one copy it got."""
+    code.write("mushin_t_lib/tasks.py", TASK.format(bias=0))
+    kernel = Kernel()
+    try:
+        kernel.run("from mushin_t_lib.tasks import helper\n")
+        kernel.run("def task(a):\n    return helper(a)\n")
+        root = kernel.ns["task"]
+        given = driver_script_entries((root, None))
+        kept = copy.deepcopy(given)
+        records = [project_fingerprints(root, scripts=given) for _ in range(3)]
+    finally:
+        kernel.close()
+    assert given == kept
+    assert records[0] == records[1] == records[2]
+    assert records[0]["places"]["folders"] == ["mushin_t_lib"]
+
+
 @pytest.mark.parametrize("given", [{}, {"<driver modules>": []}])
 def test_a_worker_whose_driver_took_no_places_records_none(code, given):
     """Its record failed, or an earlier mushin pickled the runner: a worker's own
@@ -706,6 +728,97 @@ def test_a_worker_whose_driver_took_no_places_records_none(code, given):
     target = {"net": {"_target_": "mushin_t_tasks.task"}}
     cell = cell_project_record(f"mushin_t_{id(given)}", (task,), (), target, given)
     assert cell["code"] == now["code"] and "places" not in cell
+
+
+def a_package(code, how, init):
+    """The record of a task in `mushin_t_out.mushin_t_in`, whose two folders hold
+    the ``__init__.py`` texts ``init`` (None: no such file)."""
+    for folder, text in zip(("mushin_t_out", "mushin_t_out/mushin_t_in"), init):
+        code.write(f"{folder}/__init__.py", text or "")
+        if text is None:
+            (code.root / folder / "__init__.py").unlink()
+    code.write("mushin_t_out/mushin_t_in/run.py", TASK.format(bias=0))
+    package = "mushin_t_out.mushin_t_in"
+    if how == "script":
+        return code.script("mushin_t_out/mushin_t_in/run.py", package=package)
+    if how == "module":
+        return code.module(f"{package}.run")
+    code.write(
+        "mushin_t_tasks.py",
+        f"def task(a):\n    from {package}.run import helper\n\n    return helper(a)\n",
+    )
+    return code.module("mushin_t_tasks")
+
+
+@pytest.mark.parametrize("folder", [0, 1])
+@pytest.mark.parametrize("how", ["script", "module", "a module it imports"])
+def test_a_package_that_gains_or_loses_its_init_file_is_an_edit(code, how, folder):
+    """An import of what is in the package runs the file."""
+    seeds = "import random\n\nrandom.seed(0)\n"
+    with_init: list = [None, None]
+    with_init[folder] = seeds
+    without, now = (a_package(code, how, init) for init in ((None, None), with_init))
+    name = ["mushin_t_out (file)", "mushin_t_out.mushin_t_in (file)"][folder]
+    assert name in now["code"] and name not in without["code"]
+    assert changed_project_code(stored(without), now) == [
+        f"{name}, which the cell's record does not name"
+    ]
+    for older in (False, True):
+        assert changed_project_code(stored(now, older=older), without) == [
+            f"{name}, which is no longer there"
+        ]
+    # Which an older record did not say of a folder, until its cell is reused.
+    older = stored(without, older=True)
+    assert changed_project_code(merge_project_records(older, without), now)
+
+
+@pytest.mark.parametrize("how", ["script", "module", "a module it imports"])
+def test_an_init_file_without_code_is_as_good_as_none(code, how):
+    records = [
+        a_package(code, how, (text, text)) for text in (None, "", '"""Tasks."""\n')
+    ]
+    for prior in records:
+        for now in records:
+            assert changed_project_code(stored(prior), now) == []
+
+
+def test_a_package_that_a_record_had_no_room_for_did_not_lose_its_file(
+    code, monkeypatch
+):
+    prior = a_package(code, "module", ("A = 1\n", "B = 1\n"))
+    monkeypatch.setattr("mushin._resume._FILES_MAX", 1)
+    monkeypatch.setattr("mushin._resume._TRUNCATION_WARNED", [True])
+    cut = a_package(code, "module", ("A = 1\n", "B = 1\n"))
+    assert list(cut["code"]) == ["mushin_t_out.mushin_t_in.run (file)"]
+    assert cut["places"].keys() == {"task"}
+    assert changed_project_code(stored(prior), cut) == []
+    assert changed_project_code(stored(cut), prior) == []
+
+
+def test_a_folder_that_holds_a_target_gains_an_init_file(code):
+    """What a cell's config names is recorded for the cell, with its folders."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    code.write("mushin_t_nets/small.py", "class Net:\n    pass\n")
+    config = {"net": {"_target_": "mushin_t_nets.small.Net"}}
+
+    def record(run):
+        code.forget()
+        task = importlib.import_module("mushin_t_tasks").task
+        given = driver_script_entries((task, None))
+        return cell_project_record(run, (task,), (None,), config, given)
+
+    prior = record("mushin_t_before")
+    assert prior["places"]["folders"] == ["mushin_t_nets"]
+    assert changed_project_code(stored(prior), record("mushin_t_again")) == []
+    code.write("mushin_t_nets/__init__.py", "import random\n\nrandom.seed(0)\n")
+    now = record("mushin_t_after")
+    assert "folders" not in now["places"]
+    assert changed_project_code(stored(prior), now) == [
+        "mushin_t_nets (file), which the cell's record does not name"
+    ]
+    assert changed_project_code(stored(now), prior) == [
+        "mushin_t_nets (file), which is no longer there"
+    ]
 
 
 def test_the_same_file_under_its_name_in_another_folder_is_no_move(code):
