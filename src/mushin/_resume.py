@@ -6807,25 +6807,35 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
       driver alone. So one is taken for the other only where the file reaches
       no other project file with code, which it could change (a model that it
       registers), and then a module only if the script held no more than what
-      counted, and a script by its digest as either. Its name says nothing:
-      `study.py` and the `lib/study.py` that its task moved to are both
-      ``study (script)``.
+      counted, and a script by the whole file, where ``prior`` has it under
+      its name as a module, else by its digest as either. A script's name says
+      nothing: `study.py` and the `lib/study.py` that its task moved to are
+      both ``study (script)``.
     - Then also the files that the root's file reaches. Those that ``prior``
       does not name and those of its files that are gone are matched one to
       one by their digests: a package's files name each other by relative
       imports, so none is edited when the package gets a new name. One with no
-      match was edited, added or dropped. A file with no code (an empty
-      ``__init__.py``) needs none. So too where the script kept its name
-      (`python -m one.run`, then `python -m two.run`), if files of both kinds
-      are there; a file that is only new may be one that an earlier mushin did
-      not record.
+      match was edited, added or dropped. One with no code (an empty
+      ``__init__.py``) is an edit only if it held some. A file may be left
+      over that is there under another name: a cell that failed twice records
+      the names of both attempts (`joined_project_records`). A script that is
+      gone defined the task, so it is matched too.
+    - So too where the script kept its name (`python -m one.run`, then
+      `python -m two.run`), if files of both kinds are left: one that is only
+      new, or only gone, may be one that only one way to run the script
+      imports (a package's ``__init__.py``, which `python one/run.py` does not
+      run), or that an earlier mushin did not record.
     - A ``_target_`` in the driver script (``run:Net (script)``), which the
       config names without the script's name: compared with the one of the
       same name that is gone."""
     # What a damaged record holds in place of a digest matches none.
     prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
     files = {k: digest for k, digest in prior.items() if k.endswith(" (file)")}
-    scripts = [d for k, d in prior.items() if k.endswith(" (script)") and ":" not in k]
+    scripts = {
+        k: digest
+        for k, digest in prior.items()
+        if k.endswith(" (script)") and ":" not in k
+    }
     empty = _no_code()
     moved = [key for key in roots if key in code and key not in prior]
     changed: list[str] = []
@@ -6839,24 +6849,39 @@ def _moved_code(prior: dict, code: dict, roots) -> list[str]:
             for k, digest in code.items()
         )
         if key.endswith(" (file)"):
-            same = code[key] in files.values() or (alone and code[key] in scripts)
+            same = code[key] in files.values() or (
+                alone and code[key] in scripts.values()
+            )
+        elif name in files:
+            same = alone and files[name] == whole
         else:
-            held = [files[name]] if name in files else files.values()
-            same = code[key] in scripts or (alone and not either.isdisjoint(held))
+            same = code[key] in scripts.values() or (
+                alone and not either.isdisjoint(files.values())
+            )
         if not same:
-            named = name in files
             changed.append(
-                key if named else f"{key}, which the cell's record does not name"
+                key
+                if name in files
+                else f"{key}, which the cell's record does not name"
             )
     gone = {k: digest for k, digest in prior.items() if k not in code}
-    lost = {k: d for k, d in gone.items() if k in files and d != empty}
+    old = {k: digest for k, digest in gone.items() if k in files}
+    old = {k: old[k] for k in _unmatched(old, taken)}  # no root's file before
     new = {k: d for k, d in code.items() if k not in prior and k not in roots}
-    added = {k: d for k, d in new.items() if k.endswith(" (file)") and d != empty}
-    if moved or (added and lost and any(k.endswith(" (script)") for k in code)):
-        changed += _unmatched(added, lost.values())
+    now = {k: digest for k, digest in new.items() if k.endswith(" (file)")}
+    added = _unmatched(now, old.values())
+    dropped = _unmatched(old, now.values())
+    in_script = any(k.endswith(" (script)") for k in code)
+    if moved or (in_script and added and dropped):
+        changed += [k for k in added if now[k] != empty]
         if not changed:  # else the edited file's old name says nothing more
-            missing = _unmatched(lost, [*taken, *added.values()])
-            changed += [f"{k}, which is gone" for k in missing]
+            held = {empty, *taken, *now.values()}
+            lost = [
+                k for k in dropped if old[k] not in held or (added and old[k] != empty)
+            ]
+            if moved:
+                lost += [k for k in gone if k in scripts and gone[k] not in taken]
+            changed += [f"{k}, which is gone" for k in lost]
     for k in new:
         script, colon, name = k.partition(":")
         same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]

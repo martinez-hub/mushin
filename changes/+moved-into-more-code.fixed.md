@@ -5,4 +5,4 @@ A resume reused cells whose task had moved, or whose file had a new name, in cas
 - **A file that the moved code used was emptied, dropped or added**, such as a package's `__init__.py`; or the package has a new name, was edited, and is run with `python -m`.
 - **The main block of a renamed script changes what the task reads.**
 
-Code that is only renamed keeps its cells, as before. The resilience guide lists the moves that a resume still does not notice. Cells that 0.23.3 reused wrongly keep their old record, so they run again at the next resume.
+Code that is only renamed keeps its cells, as before; but where the project files in use change with the rename, as when the program drops an `import` in the same step, they now run again once. The resilience guide lists the moves that a resume still does not notice. Cells that 0.23.3 reused wrongly keep their old record, so they run again at the next resume.

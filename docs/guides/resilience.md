@@ -247,7 +247,7 @@ extending the grid and resuming reuses the completed cells. A project module
 that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
 does (`import my_models`, which registers the models). A
-renamed file is still compared: unchanged, with the project files it uses, its
+renamed file is still compared: unchanged, and using the same project files, its
 cells are reused; edited, they run again. So is a task that moved to another
 file. But a script and a module are not one thing: an import runs the whole
 file, in each worker process too, where a script's own lines run in the driver
@@ -291,11 +291,13 @@ goes unnoticed in a script and in a module alike: a file that only the program
 uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
 factory was given calls in its own file, a submodule that
 `from package import *` takes from the package's `__all__`, and a module that a
-`try: import` found only after the cells ran. And some moves go unnoticed:
-`python study.py` that becomes `python -m package.study`, a task that moves to
-a file its cells already used, and an imported file that is later run where its
-main block, or its `__name__`, changes what the task reads. Use a fresh
-`working_dir` after editing such code, or after moving a project's files about.
+`try: import` found only after the cells ran. And some moves go unnoticed: a
+script that keeps its name and runs only one file more, or one less, than it did
+(`python study.py` that becomes `python -m package.study` runs the package's
+`__init__.py`), a task that moves to a file its cells already used, and an
+imported file that is later run where its main block, or its `__name__`, changes
+what the task reads. Use a fresh `working_dir` after editing such code, or after
+moving a project's files about.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
