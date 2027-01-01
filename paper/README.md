@@ -24,7 +24,7 @@ take a pre-release, which `hydra-joblib-launcher` allows.
 ```bash
 python3.13 -m venv /tmp/paper && . /tmp/paper/bin/activate
 pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
-pip install "mushin-py[eval,slurm]==0.23.3" hydra-core==1.3.8 omegaconf==2.3.1 \
+pip install "mushin-py[eval,slurm]==0.23.4" hydra-core==1.3.8 omegaconf==2.3.1 \
     hydra-joblib-launcher numpy==2.6.0 scipy==1.18.1 xarray==2026.12.0 scikit-learn==1.10.0 \
     psutil ipython pipefunc==0.94.0 "xyzpy[plotting]==1.3.5" h5netcdf
 

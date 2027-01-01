@@ -631,12 +631,10 @@ run("study.run(x=mushin.multirun([1, 2]), working_dir='notebook', resume=True)")
 
 
 def moved(p):
-    """with a new name for the function's file, or with the function moved from the program to another file, its cells are still reused; an edit made then or later to code that it names is seen, and one to a line run only for its effect is not, until the cells are computed from that file"""
+    """with a new name for the function's file, or with the function moved alone to another file, its cells are still reused; moved with a line that the cells did not count, they are computed once more; in the file it moved to, an edit to any line is seen"""
+    seed = "\nimport random\nrandom.seed(0)\n"
     study = """
-import random
 import mushin
-
-random.seed(0)
 
 def helper(x):
     return 1 * x
@@ -658,20 +656,19 @@ if __name__ == "__main__":
     assert p.cells(file="renamed.py") == 0
     p.edit("renamed.py", "2 * x", "3 * x")
     assert p.cells(file="renamed.py") == 2
-    p.edit("renamed.py", "3 * x", "4 * x")
-    (p.dir / "renamed.py").rename(p.dir / "study.py")
+    (p.dir / "renamed.py").unlink()
+    # The function moves alone, then with a line run only for its effect.
+    for file, text, computed in (("alone", study, 0), ("seeded", study + seed, 2)):
+        in_folder = run.replace('"out"', f'"{file}"')
+        (p.dir / "study.py").write_text(text + in_folder)
+        assert p.cells() == 2
+        (p.dir / f"{file}.py").write_text(text)
+        driver = f"import mushin\nfrom {file} import study\n"
+        (p.dir / "study.py").write_text(driver + in_folder)
+        assert p.cells() == computed, file
+    p.edit("seeded.py", "seed(0)", "seed(1)")
     assert p.cells() == 2
-    (p.dir / "task.py").write_text(study.replace("1 * x", "4 * x"))
-    (p.dir / "study.py").write_text("import mushin\nfrom task import study\n" + run)
-    assert p.cells() == 0
-    p.edit("task.py", "seed(0)", "seed(1)")
-    assert p.cells() == 0
-    p.edit("task.py", "4 * x", "5 * x")
-    assert p.cells() == 2
-    p.edit("task.py", "seed(1)", "seed(2)")
-    assert p.cells() == 2
-    (p.dir / "other.py").write_text(study.replace("1 * x", "6 * x"))
-    p.edit("study.py", "from task", "from other")
+    p.edit("seeded.py", "1 * x", "2 * x")
     assert p.cells() == 2
 
 

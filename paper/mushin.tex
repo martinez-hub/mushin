@@ -248,8 +248,8 @@ It has blind spots, which a user should know. After a change to any of these, sw
 \item \textbf{Files it does not follow}: a data or settings file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
 \item \textbf{Values}: an environment variable, a command-line option or its default, a setting that a later line changes
 (\mbox{\code{CONFIG["lr"] = 0.1}}), and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
-\item \textbf{Code that the function does not name}: a line run only for its effect (\mbox{\code{random.seed(0)}}), a function looked up by a string and, at times, an import that
-registers models.
+\item \textbf{Code in the program or notebook itself that the function does not name}: a line run only for its effect (\mbox{\code{random.seed(0)}}), a
+function looked up by a string and, at times, an import that registers models.
 \end{itemize}
 After an edit, restart the program or notebook before it sweeps again: it still runs the code that it has imported, and \mushin{} can record the
 results as the new code's.
