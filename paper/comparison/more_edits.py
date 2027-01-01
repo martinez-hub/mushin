@@ -41,9 +41,11 @@ def undone(p):
 
 
 def setting(p):
-    """the script sets the constant to another value, after importing the module"""
+    """the script sets the constant after importing the module, and the value is edited"""
+    before, after = CONSTANT
+    p.edit("sweep.py", IMPORTS, f"{IMPORTS}\nimport model\n\nmodel.{before}\n")
     p.run()
-    p.edit("sweep.py", IMPORTS, IMPORTS + "\nimport model\n\nmodel.SPLIT = 100\n")
+    p.edit("sweep.py", before, after)
     was = (p.dir / "model.py").read_text()
     p.edit("model.py", *CONSTANT)  # the same values, for as long as it takes
     right = p.truth(CELLS)

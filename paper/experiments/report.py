@@ -14,6 +14,7 @@ disagree with what was measured. Needs only the standard library.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sys
@@ -345,7 +346,6 @@ def macros() -> dict[str, str]:
     out["CrashTrials"] = str(len(trials))
     out["CrashKills"] = count(sum(t["kills"] for t in trials))
     out["CrashDamaged"] = count(sum(t["damaged_cells"] for t in trials))
-    out["CrashReused"] = count(sum(t["damaged_cells_reused"] for t in trials))
     # Counted another way: each start is a cell's first, or one that was cut short,
     # or one of a damaged cell.
     for t in trials:
@@ -358,6 +358,8 @@ def macros() -> dict[str, str]:
         sys.exit(f"{len(different)} sweeps ended with another dataset")
     if sum(t["completed_cells_rerun"] for t in trials):
         sys.exit("an intact finished cell was computed again")
+    if sum(t["damaged_cells_reused"] for t in trials):
+        sys.exit("a damaged cell was not computed again")
 
     # The first is a control, nothing changed, and no kind of change.
     kinds = [r for r in edits["changes"] if r["change"] != "nothing"]
@@ -418,9 +420,19 @@ def problems() -> list[str]:
     same = ("joblib gives the same table", "slurm gives the same analysis")
     if not all(tutorial[k] for k in same):
         found.append("the report says that joblib and SLURM gave the same results")
-    claims = (PAPER / "tutorial" / "claims.py").read_text(encoding="utf-8")
-    listed = re.search(r"^CLAIMS = \[(.*?)^\]", claims, re.M | re.S).group(1)
-    if len(load("claims")["held"]) != len(re.findall(r"\w+(?=[,)])", listed)):
+    claims = ast.parse((PAPER / "tutorial" / "claims.py").read_text(encoding="utf-8"))
+    saying = {
+        f.name: ast.get_docstring(f, clean=False)
+        for f in claims.body
+        if isinstance(f, ast.FunctionDef)
+    }
+    (listed,) = (
+        x.value
+        for x in claims.body
+        if isinstance(x, ast.Assign) and x.targets[0].id == "CLAIMS"
+    )
+    names = [x.id for x in ast.walk(listed) if isinstance(x, ast.Name)]
+    if sorted(load("claims")["held"]) != sorted(saying[name] for name in names):
         found.append("not every claim of tutorial/claims.py has held; run it")
     for tool in compared():
         file = PAPER / "comparison" / "tools" / tool["id"] / "requirements.txt"

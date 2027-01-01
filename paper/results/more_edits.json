@@ -2,7 +2,7 @@
   "changes": {
     "unused": "a function that nothing calls is added to the module",
     "undone": "the edit of a constant is undone, after a run with it",
-    "setting": "the script sets the constant to another value, after importing the module",
+    "setting": "the script sets the constant after importing the module, and the value is edited",
     "by_importlib": "the function loads the module with importlib, and the constant is edited"
   },
   "tools": {

@@ -5,7 +5,7 @@
   "machine": "x86_64",
   "cpus": 4,
   "packages": {
-   "mushin-py": "0.23.2",
+   "mushin-py": "0.23.3",
    "hydra-core": "1.3.8",
    "numpy": "2.6.0",
    "scipy": "1.18.1",
@@ -35,14 +35,14 @@
   "a second run in the same folder stops at once with an error",
   "a run refuses to start while a SLURM job of an earlier one may still run",
   "after wait=False, the first collect needs the code, and a later one does not",
-  "a cell that lost its record runs again, but not (the gap) if a killed resume had copied it and the copy lost its record too",
+  "a cell that lost its record runs again, also if a killed resume had copied it and the copy lost its record too",
   "a comment counts inside the swept function, and not elsewhere in its file",
   "an argument that is not swept is a number, a string, a boolean or a list in hydra_list, and run refuses a bare list, a dict, an array, None, and swept classes or functions",
   "in a sweep that was killed the missing cells are NaN, which xarray's mean skips, and nothing warns",
   "a method swept in a folder of its own joins the others with xarray.concat, and compare_methods takes the result, even if the joined sweep is not complete",
-  "in the program's own file a module imported only for its effect and a function looked up by its name are not seen; with the function in an imported file they are, but in cells from before it was moved there",
-  "once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later, but edits to the function itself are",
-  "once the file that was run is imported, or the reverse, edits to the rest of it are not seen, then or later",
+  "a module imported only for its effect is seen, whether the program defines the function or imports it, but not if the program also reads a name of that module, nor in a notebook that imports the function; a function looked up by its name is not seen in the program's own file",
+  "with a new name for the function's file, or with the function moved from the program to another file, its cells are still reused; an edit made then or later to code that it names is seen, and one to a line run only for its effect is not, until the cells are computed from that file",
+  "once the file that was run is imported, or the reverse, its cells are still reused, and an edit to code that the function names is seen",
   "a program that imported a file before it was edited runs the old code, and its results are recorded as the new code's",
   "a SLURM job runs the code as it is when the job starts, and records the commit of when run was called"
  ]
