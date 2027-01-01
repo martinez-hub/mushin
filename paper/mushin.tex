@@ -243,7 +243,7 @@ code that the function uses, whether in the same file or in files imported direc
 do not; in an imported file nearly any other edit does, even to a function that the experiment never calls. The rule therefore
 sometimes computes a cell that did not need it.
 
-It has blind spots. These are the main ones, and the resilience guide in the documentation lists more; after a change to any of them, sweep in a new folder:
+It has blind spots. These are the main ones, and the resilience guide in the documentation lists more. After a change to any of them, or after moving the project's files around, sweep in a new folder:
 \begin{itemize}
 \item \textbf{Files it does not follow}: a data or settings file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
 \item \textbf{Values}: an environment variable, a command-line option or its default, a setting that a later line changes
