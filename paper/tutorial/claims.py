@@ -674,7 +674,9 @@ if __name__ == "__main__":
         assert p.cells() == computed, file
         if computed:
             p.edit(f"{file}.py", "seed(0)", "seed(1)")
-            assert p.cells() == 2
+        else:
+            (p.dir / f"{file}.py").write_text(text + seed)
+        assert p.cells() == 2, file
         p.edit(f"{file}.py", "1 * x", "2 * x")
         assert p.cells() == 2
 
