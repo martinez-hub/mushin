@@ -3,7 +3,7 @@
 """Check what Sections 3 and 4 of the report say of `mushin` beyond what session.py
 runs: each function below is one claim, its docstring, and fails if it is false.
 
-    python claims.py            # about a minute; needs a SLURM, as session.py
+    python claims.py            # about three minutes; needs a SLURM, as session.py
 
 Writes `../results/claims.json`, the claims that held; `report.py --check` wants
 all of them there.
@@ -240,7 +240,7 @@ def blind_spots(p):
 
 
 def notebook(p):
-    """in a notebook the values of variables are not seen, and a function's code is"""
+    """in a notebook the values of variables and a line run only for its effect are not seen, and a function's code is"""
     cells = (
         """
 from IPython.core.interactiveshell import InteractiveShell
@@ -256,6 +256,11 @@ run("scale = 5"); run(STUDY); run(RUN)
 assert shell.user_ns["ys"] == [1, 2], "the variable was seen"
 run(STUDY.replace("x * scale", "scale * x + 1")); run(RUN)
 assert shell.user_ns["ys"] == [6, 11], "the function was not"
+run("import random"); run("random.seed(0)")
+run(STUDY.replace("x * scale", "random.random()")); run(RUN)
+first = shell.user_ns["ys"]
+run("random.seed(1)"); run(RUN)
+assert shell.user_ns["ys"] == first, "the seed was seen"
 """
     )
     code, out, err, _ = p.python("-c", cells)
@@ -705,21 +710,44 @@ assert not ds["score"].isnull().any(), ds
 assert len(compare_methods(ds)) == 3
 """
 
+JOIN_UNFINISHED = """
+import mushin
+import xarray as xr
+from mushin.benchmark import compare_methods
+old, new = mushin.collect("old"), mushin.collect("new")
+assert int(new["score"].isnull().sum()) == 1, new
+try:
+    compare_methods(xr.concat([new, old], "method"))
+except Exception as refused:
+    assert type(refused).__name__ == "IncompleteSweepError", refused
+else:
+    raise AssertionError("compared, though a cell is missing")
+assert len(compare_methods(xr.concat([old, new], "method"))) == 3
+"""
+
 
 def joined(p):
-    """a method swept in a folder of its own joins the others with xarray.concat, and compare_methods takes the result"""
+    """a method swept in a folder of its own joins the others with xarray.concat, and compare_methods takes the result, even if the joined sweep is not complete"""
     study = """
 import sys
 import mushin
 
 @mushin.sweep
 def study(method, seed):
+    if (method, seed) == ("d", 7):
+        raise RuntimeError("this cell fails")
     return dict(score=ord(method) + seed * ord(method) / 1000)
 
-study.run(method=mushin.multirun(list(sys.argv[1])), seed=mushin.multirun(range(8)), working_dir=sys.argv[2])
+study.run(
+    method=mushin.multirun(list(sys.argv[1])), seed=mushin.multirun(range(8)),
+    working_dir=sys.argv[2], on_error="nan",
+)
 """
     (p.dir / "study.py").write_text(study)
-    for command in (("study.py", "ab", "old"), ("study.py", "c", "new"), ("-c", JOIN)):
+    for command in (
+        *(("study.py", "ab", "old"), ("study.py", "c", "new"), ("-c", JOIN)),
+        *(("study.py", "d", "new"), ("-c", JOIN_UNFINISHED)),
+    ):
         code, out, err, _ = p.python(*command)
         assert code == 0, out + err
 

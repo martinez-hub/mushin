@@ -318,7 +318,13 @@ def fresh(p):
         "recorded": {
             "git commit": found[p.commit],
             "scikit-learn version": found[p.sklearn],
-            "files that are not text": sorted({Path(b).suffix or b for b in binary}),
+            # TensorBoard ends its files with the name of the computer.
+            "files that are not text": sorted(
+                {
+                    ".tfevents" if ".tfevents." in b else Path(b).suffix or b
+                    for b in binary
+                }
+            ),
         },
     }
 

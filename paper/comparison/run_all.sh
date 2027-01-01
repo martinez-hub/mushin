@@ -24,7 +24,8 @@ for tool in "${tools[@]}"; do
       version=$(cat "tools/$name/.python-version")
     fi
     uv venv -q -p "$version" "$envs/$name/env"
-    uv pip install -q --python "$python" -r "tools/$name/requirements.txt" psutil
+    uv pip install -q --python "$python" -r "tools/$name/requirements.txt" psutil ||
+      { rm -rf "${envs:?}/$name"; exit 1; } # or the next run would take it as it is
   fi
   echo "== $name"
   # A tool that fails a probe still has a result; one that cannot run has none.

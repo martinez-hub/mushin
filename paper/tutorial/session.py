@@ -4,7 +4,7 @@
 what the programs print: the paper shows these files, so no output in it is
 typed by hand.
 
-    python session.py            # about three minutes, in a fresh directory
+    python session.py            # about four minutes, in a fresh directory
 
 It needs a SLURM to submit to: `tests/slurm_cluster/start.sh` starts one on this
 machine. Writes `../results/tutorial.json` and the texts under `../results/tutorial/`.

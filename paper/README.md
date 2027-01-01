@@ -17,20 +17,23 @@ the text that rests on them no longer holds.
 
 ## Measure again
 
-In a fresh environment, with the release the report is about. Name Hydra's
-version: the requirement of `hydra-joblib-launcher` lets pip take a pre-release.
+In a clone of this repository and a fresh environment, with the release the
+report is about and the versions it was measured with. Without Hydra's, pip may
+take a pre-release, which `hydra-joblib-launcher` allows.
 
 ```bash
-python -m venv /tmp/paper && . /tmp/paper/bin/activate
+python3.13 -m venv /tmp/paper && . /tmp/paper/bin/activate
+pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
 pip install "mushin-py[eval,slurm]==0.23.2" hydra-core==1.3.8 omegaconf==2.3.1 \
-    hydra-joblib-launcher scikit-learn psutil ipython pipefunc==0.94.0 "xyzpy[plotting]==1.3.5" h5netcdf
+    hydra-joblib-launcher numpy==2.6.0 scipy==1.18.1 xarray==2026.12.0 scikit-learn==1.10.0 \
+    psutil ipython pipefunc==0.94.0 "xyzpy[plotting]==1.3.5" h5netcdf
 
 cd paper/experiments
 python overhead.py               # 16 min; run it alone on an idle machine
 python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
-python ../tutorial/session.py    # 4 min; needs a SLURM, see its docstring
-python ../tutorial/claims.py     # 3 min; needs a SLURM too
+python ../tutorial/session.py    # 4 min; needs an idle SLURM on this machine
+python ../tutorial/claims.py     # 3 min; the same
 export ENVS=/tmp/envs            # an environment for each tool goes here
 ../comparison/run_all.sh         # 45 min; needs uv
 python ../comparison/more_edits.py   # 3 min
@@ -38,9 +41,11 @@ python ../comparison/more_edits.py   # 3 min
 python report.py
 ```
 
-Every result file names the versions it was measured with. The timings and the
-crash experiment vary from run to run; the others do not. To see that for the
-comparison, run it once more into another folder and compare the two:
+As root, `tests/slurm_cluster/start.sh` starts a SLURM for this; it overwrites
+`/etc/slurm`, and its first lines name the packages it needs. Every result file names the versions it was measured with. The timings and the
+crash experiment vary from run to run. The others find the same again: `git diff`
+then shows only dates, run ids, commits and generated file names. For the
+comparison, run it once more on the same computer and compare the two:
 
 ```bash
 RESULTS=/tmp/again ../comparison/run_all.sh

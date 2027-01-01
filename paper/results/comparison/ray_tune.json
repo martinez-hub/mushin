@@ -21,7 +21,7 @@
     "files that are not text": [
      ".json",
      ".pkl",
-     ".vm"
+     ".tfevents"
     ]
    }
   },
@@ -32,7 +32,7 @@
   },
   "killed": {
    "exited 0": true,
-   "cells finished before the kill": 6,
+   "cells finished before the kill": 5,
    "finished cells computed again": 0,
    "dataset right": true
   },

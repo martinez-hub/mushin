@@ -12,5 +12,5 @@
   "by_hand": ["new cells"],
   "records_commit": false,
   "slurm": "no",
-  "slurm source": "https://sweepexp.readthedocs.io/en/latest/usage/mode.html"
+  "slurm source": "https://sweepexp.readthedocs.io/en/latest/usage/mpi.html"
 }

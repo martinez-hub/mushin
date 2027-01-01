@@ -1,0 +1,16 @@
+{
+  "name": "bencher",
+  "packages": ["holobench", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "    bench = Study().to_bench(bn.BenchRunCfg(cache_samples=True, catch=Exception))\n",
+    "new": "    bench = Study().to_bench(\n        bn.BenchRunCfg(\n            cache_samples=True,\n            catch=Exception,\n            executor=bn.Executors.MULTIPROCESSING,\n        )\n    )\n"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": [],
+  "records_commit": "option",
+  "slurm": "no",
+  "slurm source": "https://raw.githubusercontent.com/blooop/bencher/main/docs/how_to_use_bencher.md"
+}

@@ -175,16 +175,16 @@ def discussed(tools: list[dict]) -> dict[str, str]:
     said = {
         "a labeled dataset, finished cells skipped, going on after a failure": (
             reusing & those("failures", r"\yes{}") & those("dataset", r"\yes{}"),
-            {"mushin", "pipefunc", "xyzpy", "xsweep", "sweepexp"},
+            {"mushin", "pipefunc", "xyzpy", "xsweep", "sweepexp", "bencher"},
         ),
         "new cells, taken in by the closest tools": (
             {
                 tool["id"]
                 for tool in tools
-                if tool["id"] in {"pipefunc", "xyzpy", "xsweep", "sweepexp"}
+                if tool["id"] in {"pipefunc", "xyzpy", "xsweep", "sweepexp", "bencher"}
                 and "new cells" not in tool["declared"]["by_hand"]
             },
-            {"pipefunc", "xyzpy"},
+            {"pipefunc", "xyzpy", "bencher"},
         ),
         "both edits, not told where to look": (
             those("edits", r"\yes{}", r"\yes{}$^{\dagger}$"),
@@ -214,6 +214,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             {
                 *("exca", "experimaestro", "machinable", "joblib", "pipefunc"),
                 *("benchopt", "xyzpy", "signac", "ray_tune", "xsweep", "sweepexp"),
+                "bencher",
             },
         ),
         "plain Python": (
@@ -250,8 +251,12 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         ),
         "no commits": (
             {"joblib", "pipefunc", "xyzpy", "xsweep", "sweepexp"}
-            & those("commit", r"\yes{}"),
+            & those("commit", r"\yes{}", "option"),
             set(),
+        ),
+        "a commit, if asked": (
+            {"bencher"} & those("commit", "option"),
+            {"bencher"},
         ),
     }
     for sentence, (found, written) in said.items():
