@@ -834,6 +834,27 @@ def test_a_package_that_a_worker_cannot_find_is_no_folder(code, monkeypatch, ini
     assert older == (missed if init else [])
 
 
+def test_a_worker_keeps_the_folders_that_its_driver_found(code, monkeypatch):
+    """Also where it finds other ones itself."""
+    for file in ("mushin_t_out/run.py", "elsewhere/mushin_t_lib/help.py"):
+        (code.root / file).parent.mkdir(parents=True)
+    text = (
+        "from mushin_t_lib.help import K\n\n\ndef task(a):\n    return dict(v=a * K)\n"
+    )
+    code.write("mushin_t_out/run.py", text)
+    (code.root / "elsewhere/mushin_t_lib/help.py").write_text("K = 1\n")
+    monkeypatch.syspath_prepend(str(code.root / "elsewhere"))
+    importlib.invalidate_caches()
+    package = "mushin_t_out"
+    task, given, here = as_program(code, monkeypatch, "mushin_t_out/run.py", package)
+    code.forget()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "path", [p for p in sys.path if p != str(code.root)])
+        there = in_a_worker(task, given, monkeypatch)
+    assert here["places"]["folders"] == ["mushin_t_lib", "mushin_t_out"]
+    assert there == here
+
+
 INSTALLED = {
     "mushin_t_app/__init__.py": "",
     "mushin_t_app/wraps.py": "import functools\n\n\ndef twice(f):\n"
