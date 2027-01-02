@@ -3,7 +3,7 @@ mushin_cell_status.json
   "combo": {"method": "logistic", "n_train": 50, "seed": 0}
   "code_deps": {"digits (script)": "47acbe9476be92cb", "models (file)": "fd349dc48fb5eda9"}
 mushin_provenance.json
-  "timestamp": "2027-01-01T19:34:19.598261+00:00"
+  "timestamp": "2027-01-02T13:32:55.212707+00:00"
   "python": "3.13.18"
-  "git": {"sha": "a8283a6839db89f9299e0c0a14ba30c1db7345c0", "dirty": false, "branch": "master"}
-  "packages": {"mushin-py": "0.23.4", "torch": "2.16.0+cpu", "numpy": "2.6.0", "hydra-core": "1.3.8", "omegaconf": "2.3.1"}
+  "git": {"sha": "3068eae6d326d34e28fd76560c8e10b92848af31", "dirty": false, "branch": "master"}
+  "packages": {"mushin-py": "0.24.0", "torch": "2.16.0+cpu", "numpy": "2.6.0", "hydra-core": "1.3.8", "omegaconf": "2.3.1"}

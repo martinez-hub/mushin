@@ -5,7 +5,7 @@
   "machine": "x86_64",
   "cpus": 4,
   "packages": {
-   "mushin-py": "0.23.4",
+   "mushin-py": "0.24.0",
    "hydra-core": "1.3.8",
    "numpy": "2.6.0",
    "scipy": "1.18.1",
@@ -41,8 +41,9 @@
   "in a sweep that was killed the missing cells are NaN, which xarray's mean skips, and nothing warns",
   "a method swept in a folder of its own joins the others with xarray.concat, and compare_methods takes the result, even if the joined sweep is not complete",
   "a module imported only for its effect is seen, whether the program defines the function or imports it, but not if the program also reads a name of that module, nor in a notebook that imports the function; a function looked up by its name is not seen in the program's own file",
-  "with a new name for the program, or with the function moved alone from it to another file, its cells are still reused; moved with a line that the cells did not count, to a file of any name, they are computed once more; in the file it moved to, an edit to any line is seen",
-  "where the file imports no other project file: once an imported file is run, its cells are still reused; once the file that was run is imported, they are computed once more if it holds code that they did not count; either way an edit to code that the function names is seen",
+  "once the program has a new name, or the function has moved from it to another file, its cells are computed once more; in the file it moved to, an edit to any line is seen; a copy of the project in another folder reuses them",
+  "once a file that was run is imported, one that was imported is run, or python pkg/study.py becomes python -m pkg.study, the cells are computed once more; either way an edit to code that the function names is seen",
+  "a run under another command-line option that the function reads through a global reuses the cells, and warns; with the option passed to run they are computed, without a warning",
   "a program that imported a file before it was edited runs the old code, and its results are recorded as the new code's",
   "a SLURM job runs the code as it is when the job starts, and records the commit of when run was called"
  ]
