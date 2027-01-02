@@ -5421,7 +5421,11 @@ class _TaskRunner:
         # Then by the key of mushin 0.23.4 and earlier, which an entry that one
         # wrote has: it does not tell where in that code the task was defined, so
         # it is not taken where the resume above found just that to have changed.
-        for placed in (True,) if moved else (True, False):
+        # Nor does it tell what the run's pre_task was given (`PRE_TASK_CODE`).
+        from ._resume import PRE_TASK_CODE
+
+        given = isinstance(deps, dict) and PRE_TASK_CODE in (deps.get("places") or {})
+        for placed in (True,) if moved or given else (True, False):
             cache_key = self._cache_key(chash, deps, placed=placed)
             if cache_key is None:
                 break
@@ -9690,6 +9694,7 @@ class BaseWorkflow:
 
             from ._resume import (
                 code_fingerprint,
+                code_identity,
                 driver_script_entries,
                 partial_task_cacheable,
             )
@@ -9706,6 +9711,17 @@ class BaseWorkflow:
                 _rng = _random.Random(f"{num_cells}:{sample}:{sample_seed}")
                 sampled_indices = frozenset(_rng.sample(range(num_cells), sample))
 
+            # The fingerprint of pre_task's own code, as the task's (`code_hash`
+            # below), in the project-code record; of mushin's no-op, none.
+            _pre_task, _pre_task_code = self.pre_task, None
+            _pre_task_cacheable = _pre_task is BaseWorkflow.pre_task
+            if not _pre_task_cacheable:
+                _pre_task_code = code_fingerprint(
+                    _pre_task, resume=resume, caching=bool(cache_dir), role="pre_task"
+                )
+                _pre_task_cacheable = (
+                    _pre_task_code is not None and not code_identity(_pre_task)[1]
+                )
             _task_fn, _wants_resume = _prepare_task(self.task)
             _wrapped_task = task_fn_wrapper(_task_fn)
             # Whether each job's config holds the values its task ran with: a
@@ -9742,8 +9758,10 @@ class BaseWorkflow:
                 # import are recorded.
                 code_roots=(self.task,),
                 code_body_roots=(self.pre_task,),
-                cache_ok=partial_task_cacheable(self.task),
-                script_entries=driver_script_entries((self.task, self.pre_task)),
+                cache_ok=partial_task_cacheable(self.task) and _pre_task_cacheable,
+                script_entries=driver_script_entries(
+                    (self.task, self.pre_task), pre_task_code=_pre_task_code
+                ),
                 detached=detach,
                 lineage=_lineage,
                 returns_metrics=self._task_returns_metrics,
@@ -10652,9 +10670,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             of its parameters that its source does not write as literals (a
             task a factory makes: ``def task(x, factor=scale)``), compared as
             a ``partial``'s arguments are, a function among any of them by its
-            own code, defaults and closure. A task whose source no
-            file holds (piped to ``python``, ``python -c``, made by ``exec``)
-            has no code fingerprint: a resume does not see an edit to it, and
+            own code, defaults and closure, and the attributes of an object
+            that is the task or whose method is. So is ``pre_task``. A task
+            whose source no file holds (piped to ``python``, ``python -c``,
+            made by ``exec``) has no code fingerprint: a resume does not see an
+            edit to it, and
             ``cache_dir`` is not used; a run with either says so. A task
             defined in the driver script is compared by what
             its definition can reach by name in the script (a helper, a
