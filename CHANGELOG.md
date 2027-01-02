@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.24.0] - 2027-01-02
+
+### Added
+
+- A run that resumes or uses `cache_dir=` now warns when the swept function reads a command-line option by itself, through a global such as `ARGS = parser.parse_args()`: no cell's record holds the value, so a resume under another `--lr` returned the results of the first one, and said nothing. The warning names the line; pass the option to `run()` instead (`lr=args.lr`), where it is compared and recorded. It is found by reading the source, so no warning does not mean that there is none. (#667)
+
+### Changed
+
+- A resume now runs every cell again, once, after the code of the swept function has moved: the script or module that defines it has a new name, the function is in another file, that file is started another way (a program imports what was a script, or `python study.py` becomes `python -m package.study`), or a package gained or lost an `__init__.py` with code in it. So it does after a `pre_task` is dropped or replaced by a function of another name; `cache_dir=` tells the same moves apart. mushin 0.23.3 and 0.23.4 compared what the files held and reused the cells of a plain rename, but returned old results after some moves, such as a script that became part of a package whose `__init__.py` sets a seed. **Migration:** rename or move code between sweeps, not in the middle of one; a checkpoint that an interrupted cell left is not resumed from after a move either, and switching between `python pkg/study.py` and `python -m pkg.study` runs the cells again each time. The cells and cache entries of mushin 0.23.4 and earlier are reused as 0.23.4 reused them while their code is where it was, except for some cells that a worker process ran (`joblib`, `submitit`), which can run once more: where the task or `pre_task` is an object or a method of a class of the script or notebook, or a `functools.partial` that binds one, and where the worker could not find the package of a program started with `-m`. Their records lack that code, so an edit to it went unnoticed. Records that old do not show every move: resume such a sweep once before moving its code, and use a new `cache_dir` after. (#664)
+
+### Fixed
+
+- A resume, and `cache_dir=`, now compare two things that no project file holds and that went unnoticed: the attributes of the object a method is bound to (`Trainer(lr=0.1).fit` as the task, then `Trainer(lr=0.2).fit`), and what a `pre_task` is given (a `functools.partial`'s arguments, the values it closes over, an object's attributes) or is written as, for a lambda. Each returned the results computed before the change. A `pre_task`'s own source is compared as text from now on, as the task's is, so a comment in it counts. A value that mushin cannot compare, such as an object of a class of yours among those attributes, is named in a warning on a resume and keeps the sweep out of `cache_dir=`, as it does for a task's arguments. Cells of earlier versions run again once where the task is a method of an object with attributes; where the sweep has a `pre_task`, a resume reuses them and records it, and a `cache_dir` entry is computed again. (#665)
+- A resume now compares a program whose file does not end in `.py` (`./study`), one that `runpy.run_path` runs, and a module loaded from a path under a name of its own (`importlib.util.spec_from_file_location`) as it does any script: what the task uses of the file, and the project files it imports. Before, an edit to a helper that such a program imports returned the old results, as did renaming it. Cells that an earlier version computed from such a program run again once. (#666)
+
+### Misc
+
+- #662, #663, #668
+
+
 ## [0.23.4] - 2027-01-01
 
 ### Fixed
@@ -1405,7 +1425,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.4...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/martinez-hub/mushin/compare/v0.23.4...v0.24.0
 [0.23.4]: https://github.com/martinez-hub/mushin/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/martinez-hub/mushin/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/martinez-hub/mushin/compare/v0.23.1...v0.23.2
