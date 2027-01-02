@@ -350,7 +350,7 @@ run a sweep.
 Part & What it does & Extra \\
 \midrule
 Training on several GPUs & \code{HydraDDP} and \code{HydraFSDP}, strategies for Lightning
-\citep{falcon2019lightning}, let a cell train on several GPUs or nodes (last run on GPUs with version 0.7.0, Section~\ref{sec:limits}). & \code{lightning} \\
+\citep{falcon2019lightning}, let a cell train on several GPUs or nodes (not tested on GPUs in this version, Section~\ref{sec:limits}). & \code{lightning} \\
 Metric sets & \code{mushin.compare} runs trained PyTorch models on a test set, computes the usual
 metrics for classification, regression or segmentation, and compares the models. & \code{eval} \\
 Language models & \code{mushin.llm.compare\_scores} compares systems from the score of each item,
@@ -400,7 +400,7 @@ While \code{run} works in a folder it holds a lock there, and a second call stop
 program that submitted them, so \mushin{} also keeps their numbers in the folder. The next call asks SLURM about each, and
 refuses to start while one may still run. We also checked a formal model of these rules, in
 TLA+ \citep{lamport2002specifying}, over every order of events of two calls and two cells,
-crashes included. It found bugs that the tests had missed, now fixed. Gaps remain. If only the main process of a joblib sweep is killed, stop its
+crashes included. Gaps remain. If only the main process of a joblib sweep is killed, stop its
 workers by hand: the next call does not notice them. On a network filesystem without locks, \code{run} warns and goes on, and two calls can then write the same cells. On a machine without
 SLURM's commands it cannot ask about old jobs, and may also warn and go on.
 
@@ -523,7 +523,7 @@ For tuning, use Optuna \citep{akiba2019optuna} or Ray Tune \citep{liaw2018tune}.
 \item \textbf{One folder per cell.} We have measured sweeps of hundreds of cells, not of thousands. For many short cells
 pipefunc, xyzpy \citep{xyzpy} and joblib cost far less (Section~\ref{sec:evaluation}).
 \item \textbf{Clusters are the least tested part.} The SLURM launcher has not been tested on a network filesystem, which is how
-most clusters share folders. It has never run on GPU nodes, and nothing else has since version 0.7.0.
+most clusters share folders. Nothing in this version has been tested on GPUs, on a cluster or elsewhere.
 \item \textbf{It is young.} The interface may still change between minor versions, and the project has one maintainer.
 \end{itemize}
 
@@ -531,7 +531,7 @@ most clusters share folders. It has never run on GPU nodes, and nothing else has
 \label{sec:availability}
 
 \mushin{} is open source under the MIT license at \url{https://github.com/martinez-hub/mushin}. Its documentation, at
-\url{https://martinez-hub.github.io/mushin/}, has guides for each topic of Section~\ref{sec:using} and notebooks that open in Google Colab. Releases since 0.7.0 are archived at Zenodo \citep{mushin_zenodo}. Everything behind this report is in the
+\url{https://martinez-hub.github.io/mushin/}, has guides for each topic of Section~\ref{sec:using} and notebooks that open in Google Colab. Releases are archived at Zenodo \citep{mushin_zenodo}. Everything behind this report is in the
 \code{paper} folder of the repository's main branch: the study of Section~\ref{sec:using}, the script that ran it and tests of many of that section's statements
 (\code{tutorial}); the study of Section~\ref{sec:comparison} in each tool, and its tests (\code{comparison}); the
 measurements of Section~\ref{sec:evaluation} (\code{experiments}); and what they all gave (\code{results}). The model of Section~\ref{sec:protocol} is in \code{specs/launch-protocol}.
