@@ -240,15 +240,16 @@ and, once it is complete, join the two datasets with \code{xarray.concat}.
 
 The rule is that a finished cell is reused only if \mushin{} sees no change in its settings, in the function, or in the project
 code that the function uses, whether in the same file or in files imported directly or through others. In the swept function itself every edit counts, even a comment. Elsewhere comments, docstrings and formatting
-do not; in an imported file nearly any other edit does, even to a function that the experiment never calls. The rule therefore
-sometimes computes a cell that did not need it.
+do not; in an imported file nearly any other edit does, even to a function that the experiment never calls. Code that has moved counts
+as edited: once the file that holds the function has a new name, or the function is in another file, every cell is computed once
+more. The rule therefore sometimes computes a cell that did not need it.
 
-It has blind spots. These are the main ones, and the resilience guide in the documentation lists more. After a change to any
-of them, or after moving the project's files around, sweep in a new folder:
+It has blind spots. These are the main ones, and the resilience guide in the documentation lists more. After a change to any of
+them, sweep in a new folder:
 \begin{itemize}
 \item \textbf{Files it does not follow}: a data or settings file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
-\item \textbf{Values}: an environment variable, a command-line option or its default, a setting that a later line changes
-(\mbox{\code{CONFIG["lr"] = 0.1}}), and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
+\item \textbf{Values}: an environment variable, a command-line option or its default (\mushin{} warns if it can tell that the function
+reads one), a setting that a later line changes (\mbox{\code{CONFIG["lr"] = 0.1}}), and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
 \item \textbf{Code that the function does not name}: in the program or notebook, a line run only for its effect (\mbox{\code{random.seed(0)}}), a
 function looked up by a string and, at times, an import that registers models; and a file that only the program uses.
 \end{itemize}
@@ -403,7 +404,7 @@ crashes included. It found bugs that the tests had missed, now fixed. Gaps remai
 workers by hand: the next call does not notice them. On a network filesystem without locks, \code{run} warns and goes on, and two calls can then write the same cells. On a machine without
 SLURM's commands it cannot ask about old jobs, and may also warn and go on.
 
-\paragraph{Testing.} About 3{,}100 test functions run every night on Linux and Windows with Python 3.11 to 3.15, and every day on macOS;
+\paragraph{Testing.} About 3{,}200 test functions run every night on Linux and Windows with Python 3.11 to 3.15, and every day on macOS;
 others run on SLURM clusters of one and two nodes that they set up.
 
 \section{Comparison with similar tools}

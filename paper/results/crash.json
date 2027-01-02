@@ -5,7 +5,7 @@
   "machine": "x86_64",
   "cpus": 4,
   "packages": {
-   "mushin-py": "0.23.4",
+   "mushin-py": "0.24.0",
    "hydra-core": "1.3.8",
    "numpy": "2.6.0",
    "scipy": "1.18.1",
@@ -50,10 +50,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
+   "interrupted_cells": 2,
    "completed_records_kept": 54,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 32
   },
   {
    "seed": 2,
@@ -187,10 +187,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 1,
    "completed_records_kept": 115,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 9,
@@ -207,10 +207,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 2,
    "completed_records_kept": 70,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 32
   },
   {
    "seed": 10,
@@ -258,19 +258,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    9,
-    27,
+    10,
     28,
-    28
+    29,
+    29
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 92,
+   "interrupted_cells": 2,
+   "completed_records_kept": 96,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 32
   },
   {
    "seed": 13,
@@ -287,10 +287,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 86,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 33
   },
   {
    "seed": 14,
@@ -325,10 +325,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 2,
    "completed_records_kept": 83,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 32
   },
   {
    "seed": 16,
@@ -472,8 +472,8 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    28,
-    28,
+    29,
+    29,
     29,
     29
    ],
@@ -481,10 +481,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
-   "completed_records_kept": 114,
+   "interrupted_cells": 3,
+   "completed_records_kept": 116,
    "completed_cells_rerun": 0,
-   "starts": 34
+   "starts": 33
   },
   {
    "seed": 24,
@@ -538,10 +538,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
+   "interrupted_cells": 3,
    "completed_records_kept": 87,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 33
   },
   {
    "seed": 27,
@@ -707,16 +707,16 @@
     11,
     18,
     29,
-    29
+    30
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 87,
+   "interrupted_cells": 1,
+   "completed_records_kept": 88,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 36,
@@ -802,7 +802,7 @@
    "completed_at_each_kill": [
     4,
     19,
-    23,
+    24,
     28
    ],
    "damaged_cells": 0,
@@ -810,7 +810,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 74,
+   "completed_records_kept": 75,
    "completed_cells_rerun": 0,
    "starts": 32
   },
@@ -849,10 +849,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 1,
    "completed_records_kept": 90,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 31
   },
   {
    "seed": 43,
@@ -908,10 +908,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
+   "interrupted_cells": 3,
    "completed_records_kept": 87,
    "completed_cells_rerun": 0,
-   "starts": 34
+   "starts": 33
   },
   {
    "seed": 46,
@@ -1067,10 +1067,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 1,
    "completed_records_kept": 70,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 4,
@@ -1161,16 +1161,16 @@
     15,
     15,
     14,
-    27
+    17
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 64,
+   "interrupted_cells": 0,
+   "completed_records_kept": 54,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 9,
@@ -1187,10 +1187,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 2,
    "completed_records_kept": 90,
    "completed_cells_rerun": 0,
-   "starts": 39
+   "starts": 38
   },
   {
    "seed": 10,
@@ -1279,18 +1279,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     3,
-    16,
-    24,
-    28
+    13,
+    17,
+    19
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 64,
+   "interrupted_cells": 1,
+   "completed_records_kept": 45,
    "completed_cells_rerun": 0,
-   "starts": 40
+   "starts": 38
   },
   {
    "seed": 15,
@@ -1361,16 +1361,16 @@
     25,
     24,
     25,
-    24
+    28
    ],
-   "damaged_cells": 6,
+   "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 92,
+   "interrupted_cells": 2,
+   "completed_records_kept": 95,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 39
   },
   {
    "seed": 19,
@@ -1427,10 +1427,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
+   "interrupted_cells": 1,
    "completed_records_kept": 61,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 37
   },
   {
    "seed": 22,
@@ -1481,16 +1481,16 @@
     10,
     28,
     28,
-    29
+    30
    ],
-   "damaged_cells": 5,
+   "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
    "completed_records_kept": 90,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 37
   },
   {
    "seed": 25,
@@ -1527,10 +1527,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 67,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 39
   },
   {
    "seed": 27,
@@ -1599,16 +1599,16 @@
    "kills": 4,
    "completed_at_each_kill": [
     2,
-    24,
-    23,
+    15,
+    25,
     26
    ],
-   "damaged_cells": 7,
+   "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 68,
+   "interrupted_cells": 2,
+   "completed_records_kept": 62,
    "completed_cells_rerun": 0,
    "starts": 38
   },
@@ -1739,18 +1739,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     13,
-    18,
-    25,
-    30
+    17,
+    24,
+    28
    ],
-   "damaged_cells": 6,
+   "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 80,
+   "interrupted_cells": 3,
+   "completed_records_kept": 77,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 38
   },
   {
    "seed": 38,
@@ -1867,10 +1867,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 28,
    "completed_cells_rerun": 0,
-   "starts": 39
+   "starts": 40
   },
   {
    "seed": 44,
@@ -1900,14 +1900,14 @@
    "completed_at_each_kill": [
     19,
     17,
-    29,
+    28,
     28
    ],
-   "damaged_cells": 8,
+   "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 85,
    "completed_cells_rerun": 0,
    "starts": 40
@@ -1959,18 +1959,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     22,
+    28,
     26,
-    27,
-    29
+    30
    ],
-   "damaged_cells": 4,
+   "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 100,
+   "interrupted_cells": 3,
+   "completed_records_kept": 101,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 38
   },
   {
    "seed": 49,
@@ -1987,10 +1987,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 1,
    "completed_records_kept": 77,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 36
   },
   {
    "seed": 0,
@@ -2000,17 +2000,17 @@
    "completed_at_each_kill": [
     20,
     26,
-    26,
-    27
+    27,
+    28
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 99,
+   "interrupted_cells": 1,
+   "completed_records_kept": 101,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 1,
@@ -2054,18 +2054,19 @@
    "seed": 3,
    "launcher": "joblib",
    "damaging": false,
-   "kills": 1,
+   "kills": 2,
    "completed_at_each_kill": [
+    29,
     30
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 30,
+   "interrupted_cells": 1,
+   "completed_records_kept": 59,
    "completed_cells_rerun": 0,
-   "starts": 30
+   "starts": 31
   },
   {
    "seed": 4,
@@ -2082,10 +2083,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
+   "interrupted_cells": 0,
    "completed_records_kept": 97,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 30
   },
   {
    "seed": 5,
@@ -2102,10 +2103,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
+   "interrupted_cells": 2,
    "completed_records_kept": 101,
    "completed_cells_rerun": 0,
-   "starts": 34
+   "starts": 32
   },
   {
    "seed": 6,
@@ -2113,19 +2114,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    16,
-    18,
-    28,
-    28
+    15,
+    17,
+    27,
+    27
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 90,
+   "interrupted_cells": 3,
+   "completed_records_kept": 86,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 33
   },
   {
    "seed": 7,
@@ -2133,8 +2134,8 @@
    "damaging": false,
    "kills": 3,
    "completed_at_each_kill": [
-    26,
-    29,
+    27,
+    28,
     30
    ],
    "damaged_cells": 0,
@@ -2161,10 +2162,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
+   "interrupted_cells": 2,
    "completed_records_kept": 116,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 32
   },
   {
    "seed": 9,
@@ -2188,8 +2189,9 @@
    "seed": 10,
    "launcher": "joblib",
    "damaging": false,
-   "kills": 1,
+   "kills": 2,
    "completed_at_each_kill": [
+    29,
     30
    ],
    "damaged_cells": 0,
@@ -2197,7 +2199,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 0,
-   "completed_records_kept": 30,
+   "completed_records_kept": 59,
    "completed_cells_rerun": 0,
    "starts": 30
   },
@@ -2207,19 +2209,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
+    11,
     12,
-    13,
-    22,
-    25
+    21,
+    24
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 72,
+   "interrupted_cells": 1,
+   "completed_records_kept": 68,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 12,
@@ -2228,18 +2230,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     20,
-    21,
-    27,
-    27
+    20,
+    26,
+    28
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 95,
+   "interrupted_cells": 1,
+   "completed_records_kept": 94,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 13,
@@ -2303,19 +2305,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    17,
-    23,
-    26,
+    18,
+    24,
+    27,
     28
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 94,
+   "interrupted_cells": 0,
+   "completed_records_kept": 97,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 30
   },
   {
    "seed": 17,
@@ -2324,18 +2326,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     15,
-    19,
-    27,
-    28
+    18,
+    26,
+    29
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 89,
+   "interrupted_cells": 3,
+   "completed_records_kept": 88,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 33
   },
   {
    "seed": 18,
@@ -2345,17 +2347,17 @@
    "completed_at_each_kill": [
     8,
     16,
-    24,
-    29
+    25,
+    27
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 77,
+   "interrupted_cells": 1,
+   "completed_records_kept": 76,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 31
   },
   {
    "seed": 19,
@@ -2364,7 +2366,7 @@
    "kills": 4,
    "completed_at_each_kill": [
     24,
-    27,
+    26,
     29,
     29
    ],
@@ -2372,10 +2374,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 109,
+   "interrupted_cells": 2,
+   "completed_records_kept": 108,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 32
   },
   {
    "seed": 20,
@@ -2403,17 +2405,17 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    2,
-    25,
-    25,
-    28
+    1,
+    24,
+    24,
+    26
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 3,
-   "completed_records_kept": 80,
+   "completed_records_kept": 75,
    "completed_cells_rerun": 0,
    "starts": 33
   },
@@ -2426,14 +2428,14 @@
     4,
     23,
     27,
-    29
+    30
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 83,
+   "completed_records_kept": 84,
    "completed_cells_rerun": 0,
    "starts": 32
   },
@@ -2441,10 +2443,9 @@
    "seed": 23,
    "launcher": "joblib",
    "damaging": false,
-   "kills": 3,
+   "kills": 2,
    "completed_at_each_kill": [
-    16,
-    29,
+    15,
     30
    ],
    "damaged_cells": 0,
@@ -2452,7 +2453,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 0,
-   "completed_records_kept": 75,
+   "completed_records_kept": 45,
    "completed_cells_rerun": 0,
    "starts": 30
   },
@@ -2487,10 +2488,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
+   "interrupted_cells": 1,
    "completed_records_kept": 53,
    "completed_cells_rerun": 0,
-   "starts": 30
+   "starts": 31
   },
   {
    "seed": 26,
@@ -2527,10 +2528,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 110,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 33
   },
   {
    "seed": 28,
@@ -2539,16 +2540,16 @@
    "kills": 4,
    "completed_at_each_kill": [
     1,
-    11,
-    15,
-    22
+    12,
+    16,
+    24
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 49,
+   "completed_records_kept": 53,
    "completed_cells_rerun": 0,
    "starts": 31
   },
@@ -2578,19 +2579,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    14,
-    19,
-    27,
+    15,
+    17,
+    24,
     30
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 90,
+   "interrupted_cells": 2,
+   "completed_records_kept": 86,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 32
   },
   {
    "seed": 31,
@@ -2619,18 +2620,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     10,
-    15,
-    25,
-    29
+    14,
+    23,
+    24
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 79,
+   "interrupted_cells": 1,
+   "completed_records_kept": 71,
    "completed_cells_rerun": 0,
-   "starts": 30
+   "starts": 31
   },
   {
    "seed": 33,
@@ -2638,19 +2639,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    12,
-    12,
-    22,
-    24
+    11,
+    11,
+    20,
+    23
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 70,
+   "interrupted_cells": 4,
+   "completed_records_kept": 65,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 34
   },
   {
    "seed": 34,
@@ -2659,8 +2660,8 @@
    "kills": 4,
    "completed_at_each_kill": [
     9,
-    27,
     28,
+    29,
     30
    ],
    "damaged_cells": 0,
@@ -2668,7 +2669,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 94,
+   "completed_records_kept": 96,
    "completed_cells_rerun": 0,
    "starts": 31
   },
@@ -2681,14 +2682,14 @@
     15,
     20,
     21,
-    24
+    25
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 80,
+   "completed_records_kept": 81,
    "completed_cells_rerun": 0,
    "starts": 32
   },
@@ -2698,19 +2699,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    14,
-    25,
-    25,
-    28
+    15,
+    21,
+    22,
+    27
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 5,
-   "completed_records_kept": 92,
+   "interrupted_cells": 4,
+   "completed_records_kept": 85,
    "completed_cells_rerun": 0,
-   "starts": 35
+   "starts": 34
   },
   {
    "seed": 37,
@@ -2797,8 +2798,8 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    12,
-    28,
+    11,
+    27,
     29,
     30
    ],
@@ -2807,7 +2808,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 99,
+   "completed_records_kept": 97,
    "completed_cells_rerun": 0,
    "starts": 32
   },
@@ -2817,7 +2818,7 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    4,
+    5,
     14,
     24,
     29
@@ -2826,10 +2827,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 71,
+   "interrupted_cells": 3,
+   "completed_records_kept": 72,
    "completed_cells_rerun": 0,
-   "starts": 32
+   "starts": 33
   },
   {
    "seed": 43,
@@ -2838,7 +2839,7 @@
    "kills": 4,
    "completed_at_each_kill": [
     24,
-    28,
+    29,
     29,
     29
    ],
@@ -2846,10 +2847,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
-   "completed_records_kept": 110,
+   "interrupted_cells": 3,
+   "completed_records_kept": 111,
    "completed_cells_rerun": 0,
-   "starts": 34
+   "starts": 33
   },
   {
    "seed": 44,
@@ -2858,18 +2859,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     18,
-    25,
-    26,
-    29
+    24,
+    24,
+    30
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 98,
+   "interrupted_cells": 2,
+   "completed_records_kept": 96,
    "completed_cells_rerun": 0,
-   "starts": 31
+   "starts": 32
   },
   {
    "seed": 45,
@@ -2895,11 +2896,10 @@
    "seed": 46,
    "launcher": "joblib",
    "damaging": false,
-   "kills": 4,
+   "kills": 3,
    "completed_at_each_kill": [
     26,
-    27,
-    29,
+    28,
     30
    ],
    "damaged_cells": 0,
@@ -2907,7 +2907,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 0,
-   "completed_records_kept": 112,
+   "completed_records_kept": 84,
    "completed_cells_rerun": 0,
    "starts": 30
   },
@@ -2937,19 +2937,19 @@
    "damaging": false,
    "kills": 4,
    "completed_at_each_kill": [
-    11,
     12,
-    23,
-    30
+    13,
+    24,
+    26
    ],
    "damaged_cells": 0,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 76,
+   "interrupted_cells": 2,
+   "completed_records_kept": 75,
    "completed_cells_rerun": 0,
-   "starts": 33
+   "starts": 32
   },
   {
    "seed": 49,
@@ -2965,10 +2965,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
+   "interrupted_cells": 1,
    "completed_records_kept": 71,
    "completed_cells_rerun": 0,
-   "starts": 30
+   "starts": 31
   },
   {
    "seed": 0,
@@ -2985,10 +2985,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 1,
    "completed_records_kept": 75,
    "completed_cells_rerun": 0,
-   "starts": 39
+   "starts": 38
   },
   {
    "seed": 1,
@@ -2997,18 +2997,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     6,
-    7,
-    13,
-    14
+    6,
+    12,
+    13
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 33,
+   "interrupted_cells": 2,
+   "completed_records_kept": 30,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 39
   },
   {
    "seed": 2,
@@ -3016,19 +3016,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    16,
-    23,
-    30,
-    30
+    15,
+    24,
+    27,
+    29
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 93,
+   "interrupted_cells": 2,
+   "completed_records_kept": 89,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 38
   },
   {
    "seed": 3,
@@ -3038,17 +3038,17 @@
    "completed_at_each_kill": [
     21,
     20,
-    30,
-    30
+    29,
+    29
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 94,
+   "interrupted_cells": 1,
+   "completed_records_kept": 92,
    "completed_cells_rerun": 0,
-   "starts": 39
+   "starts": 38
   },
   {
    "seed": 4,
@@ -3076,17 +3076,17 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
+    29,
     28,
-    27,
-    28,
-    29
+    29,
+    28
    ],
    "damaged_cells": 8,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 104,
+   "completed_records_kept": 106,
    "completed_cells_rerun": 0,
    "starts": 39
   },
@@ -3098,17 +3098,17 @@
    "completed_at_each_kill": [
     6,
     14,
-    19,
-    27
+    20,
+    28
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 5,
-   "completed_records_kept": 59,
+   "interrupted_cells": 4,
+   "completed_records_kept": 61,
    "completed_cells_rerun": 0,
-   "starts": 42
+   "starts": 41
   },
   {
    "seed": 7,
@@ -3145,10 +3145,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 4,
    "completed_records_kept": 108,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 40
   },
   {
    "seed": 9,
@@ -3157,16 +3157,16 @@
    "kills": 4,
    "completed_at_each_kill": [
     24,
-    26,
     27,
-    27
+    27,
+    28
    ],
-   "damaged_cells": 7,
+   "damaged_cells": 8,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 97,
+   "interrupted_cells": 2,
+   "completed_records_kept": 98,
    "completed_cells_rerun": 0,
    "starts": 40
   },
@@ -3178,17 +3178,17 @@
    "completed_at_each_kill": [
     19,
     19,
-    24,
-    30
+    25,
+    27
    ],
    "damaged_cells": 4,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 88,
+   "interrupted_cells": 3,
+   "completed_records_kept": 86,
    "completed_cells_rerun": 0,
-   "starts": 35
+   "starts": 37
   },
   {
    "seed": 11,
@@ -3197,18 +3197,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     13,
-    16,
     17,
-    18
+    18,
+    20
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 59,
+   "interrupted_cells": 1,
+   "completed_records_kept": 63,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 36
   },
   {
    "seed": 12,
@@ -3216,19 +3216,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    16,
+    15,
     20,
-    22,
-    25
+    21,
+    27
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
+   "interrupted_cells": 5,
    "completed_records_kept": 76,
    "completed_cells_rerun": 0,
-   "starts": 41
+   "starts": 42
   },
   {
    "seed": 13,
@@ -3237,18 +3237,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     14,
-    21,
-    29,
-    29
+    27,
+    28,
+    28
    ],
-   "damaged_cells": 5,
+   "damaged_cells": 8,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 88,
+   "interrupted_cells": 3,
+   "completed_records_kept": 89,
    "completed_cells_rerun": 0,
-   "starts": 35
+   "starts": 41
   },
   {
    "seed": 14,
@@ -3265,10 +3265,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
+   "interrupted_cells": 3,
    "completed_records_kept": 77,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 15,
@@ -3305,10 +3305,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 1,
    "completed_records_kept": 98,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 35
   },
   {
    "seed": 17,
@@ -3325,10 +3325,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
+   "interrupted_cells": 2,
    "completed_records_kept": 107,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 38
   },
   {
    "seed": 18,
@@ -3336,19 +3336,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    21,
-    21,
     22,
-    28
+    22,
+    23,
+    29
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 87,
+   "interrupted_cells": 0,
+   "completed_records_kept": 91,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 35
   },
   {
    "seed": 19,
@@ -3365,10 +3365,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 108,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 38
   },
   {
    "seed": 20,
@@ -3377,18 +3377,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     6,
-    9,
-    27,
-    29
+    10,
+    26,
+    28
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 65,
+   "interrupted_cells": 0,
+   "completed_records_kept": 64,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 36
   },
   {
    "seed": 21,
@@ -3405,10 +3405,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 5,
+   "interrupted_cells": 1,
    "completed_records_kept": 76,
    "completed_cells_rerun": 0,
-   "starts": 40
+   "starts": 36
   },
   {
    "seed": 22,
@@ -3419,16 +3419,16 @@
     6,
     18,
     17,
-    22
+    21
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 58,
+   "interrupted_cells": 2,
+   "completed_records_kept": 57,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 37
   },
   {
    "seed": 23,
@@ -3437,16 +3437,16 @@
    "kills": 4,
    "completed_at_each_kill": [
     24,
-    28,
-    28,
-    27
+    27,
+    27,
+    26
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 101,
+   "completed_records_kept": 98,
    "completed_cells_rerun": 0,
    "starts": 37
   },
@@ -3465,10 +3465,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
+   "interrupted_cells": 3,
    "completed_records_kept": 63,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 38
   },
   {
    "seed": 25,
@@ -3478,17 +3478,17 @@
    "completed_at_each_kill": [
     18,
     28,
-    28,
-    27
+    29,
+    28
    ],
    "damaged_cells": 7,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
-   "completed_records_kept": 94,
+   "interrupted_cells": 5,
+   "completed_records_kept": 96,
    "completed_cells_rerun": 0,
-   "starts": 41
+   "starts": 42
   },
   {
    "seed": 26,
@@ -3516,19 +3516,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    13,
-    29,
-    29,
-    28
+    12,
+    27,
+    27,
+    27
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 94,
+   "interrupted_cells": 3,
+   "completed_records_kept": 88,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 38
   },
   {
    "seed": 28,
@@ -3536,19 +3536,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    4,
-    25,
+    3,
     24,
-    29
+    28,
+    28
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 77,
+   "interrupted_cells": 2,
+   "completed_records_kept": 78,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 29,
@@ -3557,18 +3557,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     10,
-    21,
-    28,
-    27
+    22,
+    29,
+    28
    ],
    "damaged_cells": 4,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 82,
+   "interrupted_cells": 2,
+   "completed_records_kept": 85,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 36
   },
   {
    "seed": 30,
@@ -3585,10 +3585,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 4,
    "completed_records_kept": 81,
    "completed_cells_rerun": 0,
-   "starts": 39
+   "starts": 40
   },
   {
    "seed": 31,
@@ -3617,18 +3617,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     12,
-    19,
-    17,
+    20,
+    18,
     25
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 67,
+   "interrupted_cells": 1,
+   "completed_records_kept": 69,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 33,
@@ -3636,19 +3636,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    30,
-    30,
     29,
+    29,
+    30,
     30
    ],
-   "damaged_cells": 6,
+   "damaged_cells": 8,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 113,
+   "completed_records_kept": 110,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 39
   },
   {
    "seed": 34,
@@ -3665,10 +3665,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 2,
    "completed_records_kept": 79,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 35,
@@ -3676,19 +3676,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    23,
-    23,
-    26,
-    27
+    22,
+    22,
+    30,
+    30
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 93,
+   "interrupted_cells": 0,
+   "completed_records_kept": 98,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 36
   },
   {
    "seed": 36,
@@ -3696,9 +3696,9 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    22,
-    25,
-    29,
+    23,
+    27,
+    30,
     29
    ],
    "damaged_cells": 6,
@@ -3706,7 +3706,7 @@
    "exit": 0,
    "equal": true,
    "interrupted_cells": 1,
-   "completed_records_kept": 99,
+   "completed_records_kept": 103,
    "completed_cells_rerun": 0,
    "starts": 37
   },
@@ -3717,18 +3717,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     14,
-    15,
-    21,
-    25
+    26,
+    29,
+    28
    ],
-   "damaged_cells": 4,
+   "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
-   "completed_records_kept": 71,
+   "interrupted_cells": 2,
+   "completed_records_kept": 91,
    "completed_cells_rerun": 0,
-   "starts": 37
+   "starts": 38
   },
   {
    "seed": 38,
@@ -3759,16 +3759,16 @@
     15,
     22,
     26,
-    28
+    29
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 4,
-   "completed_records_kept": 85,
+   "interrupted_cells": 3,
+   "completed_records_kept": 86,
    "completed_cells_rerun": 0,
-   "starts": 40
+   "starts": 39
   },
   {
    "seed": 40,
@@ -3817,7 +3817,7 @@
    "kills": 4,
    "completed_at_each_kill": [
     11,
-    12,
+    13,
     28,
     30
    ],
@@ -3825,10 +3825,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 77,
+   "interrupted_cells": 1,
+   "completed_records_kept": 78,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 35
   },
   {
    "seed": 43,
@@ -3836,19 +3836,19 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    4,
-    7,
-    26,
-    27
+    3,
+    6,
+    25,
+    26
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 58,
+   "interrupted_cells": 3,
+   "completed_records_kept": 54,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 39
   },
   {
    "seed": 44,
@@ -3857,18 +3857,18 @@
    "kills": 4,
    "completed_at_each_kill": [
     6,
+    19,
     27,
-    29,
-    30
+    29
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 0,
-   "completed_records_kept": 86,
+   "interrupted_cells": 2,
+   "completed_records_kept": 75,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 38
   },
   {
    "seed": 45,
@@ -3876,17 +3876,17 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    9,
-    15,
-    27,
-    29
+    8,
+    14,
+    26,
+    27
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 75,
+   "completed_records_kept": 70,
    "completed_cells_rerun": 0,
    "starts": 37
   },
@@ -3899,16 +3899,16 @@
     7,
     7,
     14,
-    23
+    22
    ],
    "damaged_cells": 5,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 1,
-   "completed_records_kept": 46,
+   "interrupted_cells": 2,
+   "completed_records_kept": 45,
    "completed_cells_rerun": 0,
-   "starts": 36
+   "starts": 37
   },
   {
    "seed": 47,
@@ -3918,15 +3918,15 @@
    "completed_at_each_kill": [
     18,
     23,
-    30,
-    29
+    29,
+    28
    ],
    "damaged_cells": 6,
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
    "interrupted_cells": 2,
-   "completed_records_kept": 94,
+   "completed_records_kept": 92,
    "completed_cells_rerun": 0,
    "starts": 38
   },
@@ -3945,10 +3945,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 3,
+   "interrupted_cells": 2,
    "completed_records_kept": 59,
    "completed_cells_rerun": 0,
-   "starts": 38
+   "starts": 37
   },
   {
    "seed": 49,
@@ -3956,8 +3956,8 @@
    "damaging": true,
    "kills": 4,
    "completed_at_each_kill": [
-    7,
-    27,
+    6,
+    26,
     29,
     29
    ],
@@ -3965,10 +3965,10 @@
    "damaged_cells_reused": 0,
    "exit": 0,
    "equal": true,
-   "interrupted_cells": 2,
-   "completed_records_kept": 84,
+   "interrupted_cells": 3,
+   "completed_records_kept": 82,
    "completed_cells_rerun": 0,
-   "starts": 40
+   "starts": 41
   }
  ]
 }
