@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.24.1] - 2027-01-02
+
+### Fixed
+
+- `python -m mushin guide` prints a guide that fits in one command output again. The guide of 0.24.0 had grown past the 30,000 characters that Claude Code shows of a command's output, so an agent that ran the command, as the docs tell it to, saw a preview of the first lines and had to open the rest by itself. The rules for resuming are shorter, and the [resilience guide](https://martinez-hub.github.io/mushin/guides/resilience/) has the detail. The guide also says that `compare_methods` corrects p-values within one call only, and where a cell's swept values are recorded. (#675)
+
+### Misc
+
+- #670, #671, #672, #673, #674
+
+
 ## [0.24.0] - 2027-01-02
 
 ### Added
@@ -1425,7 +1436,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/martinez-hub/mushin/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/martinez-hub/mushin/compare/v0.23.4...v0.24.0
 [0.23.4]: https://github.com/martinez-hub/mushin/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/martinez-hub/mushin/compare/v0.23.2...v0.23.3
