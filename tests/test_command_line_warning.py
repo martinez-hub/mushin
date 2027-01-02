@@ -295,6 +295,44 @@ def test_a_task_that_reads_no_option(project, script):
 
 
 @pytest.mark.parametrize(
+    "made, line",
+    [
+        ("    def task(a):\n        return len(sys.argv)\n", "return len(sys.argv)"),
+        ("    task = lambda a: len(sys.argv)\n", "task = lambda a: len(sys.argv)"),
+        (
+            "    @functools.cache\n    def task(a):\n        return parser.parse_args()\n",
+            "return parser.parse_args()",
+        ),
+        # Functions that it closes over: one made beside it, and one it is given.
+        (
+            "    def lr():\n        return parser.parse_args().lr\n\n"
+            "    def task(a):\n        return lr() if a else task(1)\n",
+            "return parser.parse_args().lr",
+        ),
+        ("    def task(a):\n        return given(a)\n", READS),
+        # What is beside it and not used.
+        (
+            "    def other():\n        return sys.argv\n\n"
+            "    def task(a):\n        return a\n\n    other()\n",
+            None,
+        ),
+        (
+            "    other, rest = lambda: sys.argv, sys.argv\n"
+            "    task = lambda a: a\n    other()\n",
+            None,
+        ),
+    ],
+)
+def test_a_task_made_in_a_function(project, made, line):
+    script = "import functools, sys\n" + PARSE
+    script += "\n\ndef fit(a):\n    return ARGS.lr\n"
+    script += (
+        "\n\ndef make(given):\n" + made + "    return task\n\n\ntask = make(fit)\n"
+    )
+    assert read(project({"study.py": script})) == [f"study.py: {line}"] * bool(line)
+
+
+@pytest.mark.parametrize(
     "code, reads",
     [
         ("import tyro\nA = tyro.cli(C)", True),

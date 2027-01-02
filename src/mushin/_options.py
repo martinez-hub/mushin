@@ -96,19 +96,24 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
     _module_file.cache_clear()  # a later run may have other files
     files: dict[Path, _File] = {}
     called: set[str] = set()  # the attributes that the code reads, by name
-    for root in roots:
-        if root is None:
-            continue
-        for namespace, names, found, _ in _root_definitions(root):
+    pending = [root for root in roots if root is not None]
+    seen = set(map(id, pending))
+    while pending:
+        for namespace, names, found, _ in _root_definitions(pending.pop()):
             kind, file = _definition_kind(namespace), namespace.get("__file__")
             main = kind == "script"
             if not main and not (kind == "file" and file.endswith(".py")):
                 continue  # a notebook's, or installed
             inside = found.__qualname__.split(".")
-            if "<locals>" in inside and hasattr(found, "__code__"):
+            code = getattr(found, "__code__", None) if "<locals>" in inside else None
+            if code is not None:
                 # The function around it runs in the driver, not in a cell, and
-                # the values closed over are part of the task's fingerprint.
-                names = _globals_read(found.__code__)
+                # the values closed over are part of the task's fingerprint. So
+                # only its own body counts, and the functions it closes over.
+                names = _globals_read(code)
+                closed = [f for f in _closed_over(found) if id(f) not in seen]
+                seen.update(map(id, closed))
+                pending += closed
             called.add(inside[-1])
             path = Path(file).resolve()
             if path not in files:
@@ -118,6 +123,8 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
                 # `runpy.run_path` and a loader of a path name the file otherwise
                 files[path].guards = main and namespace["__name__"] == "__main__"
             files[path].names |= names
+            if code is not None:
+                files[path].nested.add((code.co_name, code.co_firstlineno))
 
     files = _with_reads(files)
     while True:
@@ -163,6 +170,17 @@ def _with_reads(files: dict[Path, _File]) -> dict[Path, _File]:
     return {path: file for path, file in found.items() if path in leading}
 
 
+def _closed_over(function: types.FunctionType) -> Iterator[types.FunctionType]:
+    """The functions among the values that a function closes over."""
+    for cell in function.__closure__ or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:  # an empty cell: a name that is not bound yet
+            continue
+        if type(value) is types.FunctionType:
+            yield value
+
+
 def _globals_read(code: types.CodeType) -> set[str]:
     """The globals that a function's code, and the code nested in it, reads."""
     names = {i.argval for i in dis.get_instructions(code) if i.opname == "LOAD_GLOBAL"}
@@ -181,6 +199,9 @@ class _File:
         name = module if isinstance(module, str) else ""
         self.package = name if is_package else name.rpartition(".")[0]
         self.names: set[str] = set()
+        # The functions made in another that the task is or closes over, by name
+        # and first line: each counts by its body, as no top-level name has it.
+        self.nested: set[tuple[str, int]] = set()
         try:
             self._source = path.read_bytes()
         except OSError:  # it is gone since it was imported
@@ -229,6 +250,7 @@ class _File:
         names = frozenset(self.names)
         if self._counts is None or self._counts[0] != names:
             tree = _counted(self._source, self.path, names, main=self.main)
+            tree.body += self._nested_bodies()
             changes = _changes(self._whole, _loaded(ast.walk(tree)), self._own)
             tree.body += changes
             self._counts = names, tree
@@ -242,6 +264,16 @@ class _File:
                 if method and child.name not in called and child.name[:2] != "__":
                     continue
                 stack.append(child)
+
+    def _nested_bodies(self) -> Iterator[ast.stmt]:
+        for node in ast.walk(self._whole) if self.nested else ():
+            if isinstance(node, (*_FUNCTION, ast.Lambda)):
+                # Where its code starts: at its first decorator, if it has any.
+                lines = [d.lineno for d in getattr(node, "decorator_list", ())]
+                name = getattr(node, "name", "<lambda>")
+                if (name, min([node.lineno, *lines])) in self.nested:
+                    body = node.body
+                    yield from body if isinstance(body, list) else [ast.Expr(body)]
 
     @functools.cached_property
     def _imports(self) -> dict[str, str]:
