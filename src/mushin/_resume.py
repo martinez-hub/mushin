@@ -830,9 +830,12 @@ def config_hash_from_before_types(prior_hash: Any, data) -> bool:
     return prior_hash == _short_hash(payload.encode())
 
 
-def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str | None:
+def code_fingerprint(
+    fn, *, resume: bool = False, caching: bool = False, role: str = "task"
+) -> str | None:
     """Stable short hash of a task's code (`code_identity`), or None if no
-    source of it can be read.
+    source of it can be read. Of a ``pre_task``'s too (``role``), which the
+    project-code record then holds (`PRE_TASK_CODE`).
 
     Complements ``config_fingerprint`` in the resume guard: a task whose
     *body* was edited between runs (same config, same combo key) would
@@ -864,7 +867,9 @@ def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str 
     identity, uncovered = code_identity(fn)
     if (resume or caching) and (uncovered or identity is None):
         warn_best_effort(
-            _unfingerprinted(fn, identity, uncovered, resume=resume, caching=caching),
+            _unfingerprinted(
+                fn, identity, uncovered, resume=resume, caching=caching, role=role
+            ),
             stacklevel=3,
         )
     if identity is None or _SOURCE_DIGEST.fullmatch(identity):
@@ -873,15 +878,22 @@ def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str 
 
 
 def _unfingerprinted(
-    fn, identity: str | None, uncovered: list[str], *, resume: bool, caching: bool
+    fn,
+    identity: str | None,
+    uncovered: list[str],
+    *,
+    resume: bool,
+    caching: bool,
+    role: str = "task",
 ) -> str:
-    """The warning `code_fingerprint` gives for a task whose fingerprint
-    leaves something out (``uncovered``) or that has none (``identity``
-    None), saying what a resume and ``cache_dir`` each do about it."""
+    """The warning `code_fingerprint` gives for a task (or ``pre_task``:
+    ``role``) whose fingerprint leaves something out (``uncovered``) or that has
+    none (``identity`` None), saying what a resume and ``cache_dir`` each do
+    about it."""
     if identity is not None:
         # Written `?` in the identity: the fingerprint is the same whatever
         # it holds, so a record matches it whatever it held then.
-        lacks = f"the task's fingerprint does not cover {'; '.join(uncovered)}"
+        lacks = f"the {role}'s fingerprint does not cover {'; '.join(uncovered)}"
         resumed = (
             "A resume does not compare it: it reuses each cell completed "
             "before, whatever it was when the cell ran; use a fresh "
@@ -890,26 +902,32 @@ def _unfingerprinted(
     else:
         name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
         why = "; ".join(uncovered) or (
-            f"no source of the task {name} can be read (no file holds it: a "
+            f"no source of the {role} {name} can be read (no file holds it: a "
             "script piped to python, python -c, exec)"
         )
-        lacks = f"the task's code has no fingerprint: {why}"
+        lacks = f"the {role}'s code has no fingerprint: {why}"
         resumed = (
             "A resume does not see an edit to it: it reuses each cell recorded "
-            "with no fingerprint of the task's code, and runs again each one "
-            "recorded with one; a cell it runs does not resume from a "
-            "checkpoint an earlier run left."
+            f"with no fingerprint of the {role}'s code, and runs again each one "
+            "recorded with one"
+            # A record compares what a pre_task's says; a task's says nothing.
+            + (
+                "; a cell it runs does not resume from a checkpoint an earlier "
+                "run left."
+                if role == "task"
+                else "."
+            )
         )
     said = [f"resume/cache_dir: {lacks}."]
     if resume:
         said.append(resumed)
     if caching:
         said.append(
-            "The task is kept out of cache_dir: its cells are neither looked "
-            "up there nor stored there."
+            f"The {'task is' if role == 'task' else 'sweep is'} kept out of "
+            "cache_dir: its cells are neither looked up there nor stored there."
         )
     if identity is None and not uncovered:
-        said.append("Define the task in a file to have its edits seen.")
+        said.append(f"Define the {role} in a file to have its edits seen.")
     return " ".join(said)
 
 
@@ -946,7 +964,8 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     order and depth: a partial is ``partial:<its function's>:<args>:
     <sorted keywords>``, so two partials of one function over other
     arguments differ, and a callable object, which has no source of its
-    own, ``obj:<its class's>:<its sorted attributes>``. Bound values are
+    own, ``obj:<its class's>:<its sorted attributes>``; a method of an object
+    that has attributes is ``bound:<its function's>:<those>``. Bound values are
     written as their ``repr`` when that is faithful (plain scalars, strings
     and containers of them), else as `_value_text`; one
     neither can represent (an object of an arbitrary class) is written
@@ -1046,6 +1065,17 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             args = bound(target.args, what, depth)
             kw = bound(sorted((target.keywords or {}).items()), what, depth)
             return f"partial:{inner}:{args}:{kw}"
+        if type(target) is types.MethodType:
+            # `Exp(lr=0.1).train`: the object's state is the task's as much as a
+            # partial's arguments are, and no file holds it. A class method's
+            # class is in one, and a method of an object without any attribute
+            # is its function's source, as mushin always wrote it.
+            inner = identity(target.__func__, depth + 1)
+            owner = target.__self__
+            if inner is None or isinstance(owner, type):
+                return inner
+            said = state_of(owner, depth)
+            return inner if said == "[]" else f"bound:{inner}:{said}"
         if callable(target):
             try:
                 unwrapped = inspect.unwrap(target)
@@ -1100,16 +1130,16 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
         cls = identity(type(target), depth + 1)
         if cls is None:
             return None
+        return f"obj:{cls}:{state_of(target, depth)}"
+
+    def state_of(target: Any, depth: int) -> str:
+        what = f"the state of {type(target).__qualname__}"
         try:
             state = sorted(vars(target).items())
         except TypeError:  # no __dict__ (slots): its state is not visible
-            uncovered.append(
-                f"the state of {type(target).__qualname__} (an object without "
-                "a __dict__)"
-            )
-            return f"obj:{cls}:?"
-        what = f"the state of {type(target).__qualname__}"
-        return f"obj:{cls}:{bound(state, what, depth)}"
+            uncovered.append(f"{what} (an object without a __dict__)")
+            return "?"
+        return bound(state, what, depth)
 
     return identity(fn, 0), uncovered
 
@@ -6272,6 +6302,13 @@ def _code_global_names(code) -> set[str]:
     return names
 
 
+#: The key of a record's places for the fingerprint of ``pre_task``
+#: (`code_fingerprint`): what the project files do not hold of it, the arguments
+#: a partial binds, what it closes over, an object's state, and a lambda's own
+#: text. The task's is a field of the cell's status, which mushin always wrote.
+PRE_TASK_CODE = "pre_task code"
+
+
 def _root_definitions(root, depth: int = 0):
     """``(namespace, names, object, depth)`` for each function or class that a
     root is or wraps, and for those that a partial or a bound method holds
@@ -6442,7 +6479,7 @@ def _driver_modules() -> list[str]:
     return _resolved(pairs, "__main__", False, package=package)
 
 
-def driver_script_entries(roots) -> dict:
+def driver_script_entries(roots, *, pre_task_code: str | None = None) -> dict:
     """The entries of the driver scripts the roots are defined in, taken in
     the driver when a run starts: ``{file: (digest, imports, package)}``, and
     for roots defined in a notebook ``{NOTEBOOK_ENTRIES: {key: digest},
@@ -6451,7 +6488,7 @@ def driver_script_entries(roots) -> dict:
     driver script defines none of them ``{DRIVER_MODULES: [module, ...]}``
     (``_driver_modules``), and always ``{ROOT_PLACES: places}``
     (``_root_places``; ``roots`` are the task and ``pre_task``, which may be
-    None). A
+    None; with ``pre_task_code``, the fingerprint of the latter's own code). A
     parallel worker runs the driver's pickled script functions, so the
     driver's view of the script is the one that runs; the runner ships these
     to every cell, so an edit to the script while the sweep runs is not
@@ -6477,7 +6514,9 @@ def driver_script_entries(roots) -> dict:
         for root in roots:
             if root is not None:
                 _root_entries(root, seeds, scripts, notebooks)
-        places = _root_places(roots)
+        places: dict = _root_places(roots)
+        if pre_task_code is not None:
+            places[PRE_TASK_CODE] = pre_task_code
         out: dict = {ROOT_PLACES: places}
         packaged = []
         for file, (namespace, names, objects) in scripts.items():
@@ -7085,6 +7124,10 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
                 or "its functions, now wrapped in another order"
             )
             changed.append(says if role == "task" else f"{role}: {says}")
+        if not changed and prior["places"].get(PRE_TASK_CODE) != (
+            current["places"].get(PRE_TASK_CODE)
+        ):
+            changed.append("pre_task, or a value it is given")
         if not changed:
             changed = [
                 f"{entry}, which the cell's record does not name"

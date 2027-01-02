@@ -196,7 +196,9 @@ rules:
   task binds, or to the values a task closes over or the defaults its
   source does not write as literals, as one a factory makes does
   (`def task(x, factor=scale)`), a function among them by its own code,
-  defaults and closure). In the driver
+  defaults and closure, or to the attributes of an object that is the task or
+  whose method is (`Trainer(lr=0.1).fit`); the same goes for a `pre_task`). In
+  the driver
   script, only what the task's definition can
   reach by name counts, and a project module the script imports and never
   names (it registers the models, say), not the `run(...)` call, top-level

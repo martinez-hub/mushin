@@ -1136,3 +1136,218 @@ def test_a_resume_of_a_task_with_no_source(tmp_path, first):
     else:
         assert _RAN == []
         assert wf.to_xarray()["v"].values.tolist() == [10.0, 20.0]
+
+
+class _Exp:
+    """An experiment whose setting is an attribute, not an argument."""
+
+    def __init__(self, by=None):
+        if by is not None:
+            self.by = by
+
+    def train(self, x):
+        _RAN.append(x)
+        return dict(v=float(x) * self.by)
+
+    def __call__(self, x):
+        _SCALE[:] = [self.by]
+
+    def prepare(self, x):
+        _SCALE[:] = [self.by]
+
+    @classmethod
+    def build(cls, x):
+        return dict(v=float(x))
+
+
+class _Slotted:
+    __slots__ = ("by",)
+
+    def train(self, x):
+        return dict(v=float(x) * self.by)
+
+
+def test_a_method_is_known_by_the_object_it_is_bound_to():
+    """`Exp(5).train` was its function's source alone, so a resume with
+    `Exp(7).train` returned the results of the first."""
+    source = code_identity(_Exp.train)
+    assert source[1] == [] and _resume._SOURCE_DIGEST.fullmatch(source[0])
+    five, seven = (code_identity(_Exp(by).train) for by in (5, 7))
+    assert five[1] == seven[1] == [] and five[0] != seven[0]
+    assert five[0].startswith(f"bound:{source[0]}:")
+    assert five == code_identity(_Exp(5).train)
+    # Inside a partial too, and through a decorator of the method.
+    partials = [code_identity(functools.partial(_Exp(by).train)) for by in (5, 7)]
+    assert partials[0] != partials[1]
+    # Nothing more to say of these: what mushin always wrote.
+    assert code_identity(_Exp().train) == source
+    build = (_resume._short_hash(inspect.getsource(_Exp.build).encode()), [])
+    assert code_identity(_Exp.build) == code_identity(_Exp(5).build) == build
+
+
+@pytest.mark.parametrize(
+    "task, what",
+    [
+        (_Exp(object()).train, "the state of _Exp (a value of type object)"),
+        (_Slotted().train, "the state of _Slotted (an object without a __dict__)"),
+    ],
+    ids=["an object it holds", "slots"],
+)
+def test_the_state_of_a_methods_object_that_it_cannot_compare_is_named(task, what):
+    identity, uncovered = code_identity(task)
+    assert identity.endswith(":?") and uncovered == [what]
+    assert not _resume.partial_task_cacheable(task)
+
+
+_SCALE = [1]
+
+
+def _scaled_by_pre_task(x):
+    _RAN.append(x)
+    return dict(v=float(x) * _SCALE[0])
+
+
+def _set_scale(x, by):
+    _SCALE[:] = [by]
+
+
+def _unused(x, by):
+    pass
+
+
+def _setter(by):
+    def pre(x):
+        _SCALE[:] = [by]
+
+    return pre
+
+
+_PRE_LAMBDAS = {
+    5: lambda x: _set_scale(x, 5),
+    7: lambda x: _set_scale(x, 7),
+}
+
+#: What gives a `pre_task` its value where no project file tells two apart.
+_PRE_TASKS = {
+    "a partial": lambda by: functools.partial(_set_scale, by=by),
+    "a closure": _setter,
+    "an object": _Exp,
+    "a method": lambda by: _Exp(by).prepare,
+    "a lambda": _PRE_LAMBDAS.get,
+}
+
+
+def _run_with(pre_task, wd, **more):
+    """The cells a run with ``pre_task`` computes, its results, and what it said."""
+    _RAN.clear()
+    members = {"task": staticmethod(_scaled_by_pre_task)}
+    if pre_task is not None:
+        members["pre_task"] = staticmethod(pre_task)
+    wf = type("W", (MultiRunMetricsWorkflow,), members)()
+    _SCALE[:] = [1]
+    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=str(wd), **more)
+    return list(_RAN), wf.to_xarray()["v"].values.tolist(), said
+
+
+@pytest.mark.parametrize("make", _PRE_TASKS.values(), ids=_PRE_TASKS)
+def test_a_resume_sees_what_a_pre_task_is_given(tmp_path, make):
+    """Regression: the project files say what a `pre_task` is, not what it is
+    given, so each of these returned the results of the first run."""
+    assert _run_with(make(5), tmp_path)[:2] == ([1, 2], [5.0, 10.0])
+    assert _run_with(make(5), tmp_path, resume=True) == ([], [5.0, 10.0], [])
+    ran, values, said = _run_with(make(7), tmp_path, resume=True)
+    assert (ran, values) == ([1, 2], [7.0, 14.0])
+    assert all("(pre_task, or a value it is given)" in m for m in said) and said
+    assert _run_with(make(7), tmp_path, resume=True) == ([], [7.0, 14.0], [])
+
+
+@pytest.mark.parametrize("make", _PRE_TASKS.values(), ids=_PRE_TASKS)
+def test_cache_dir_tells_what_a_pre_task_is_given(tmp_path, monkeypatch, make):
+    from mushin.workflows import _TaskRunner
+
+    cache = {"cache_dir": str(tmp_path / "cache")}
+    key = _TaskRunner._cache_key
+    with monkeypatch.context() as patch:
+        # An entry of mushin 0.23.4, whose key has no word of it.
+        patch.setattr(
+            _TaskRunner, "_cache_key", lambda *a, placed=True: key(*a, placed=False)
+        )
+        assert _run_with(make(5), tmp_path / "0", **cache)[0] == [1, 2]
+    assert _run_with(make(7), tmp_path / "1", **cache)[:2] == ([1, 2], [7.0, 14.0])
+    assert _run_with(make(5), tmp_path / "2", **cache)[:2] == ([1, 2], [5.0, 10.0])
+    for by, wd in ((7, "3"), (5, "4")):
+        values = [1.0 * by, 2.0 * by]
+        assert _run_with(make(by), tmp_path / wd, **cache) == ([], values, [])
+
+
+def test_a_pre_task_it_cannot_compare_is_named_and_not_cached(tmp_path):
+    """As a task's: a resume says that it reuses the cells, and `cache_dir` is
+    neither read nor written."""
+    cache = tmp_path / "cache"
+    sourceless: dict = {}
+    exec("def pre(x):\n    pass\n", sourceless)
+    for n, (pre, what) in enumerate(
+        [
+            (
+                functools.partial(_unused, by=_Opaque()),
+                "the pre_task's fingerprint does not cover the arguments a functools.partial",
+            ),
+            (
+                sourceless["pre"],
+                "the pre_task's code has no fingerprint: no source of the pre_task pre can",
+            ),
+        ]
+    ):
+        runs = [
+            dict(working_dir=tmp_path / f"{n}"),
+            dict(working_dir=tmp_path / f"{n}", resume=True),
+            dict(working_dir=tmp_path / f"{n}c", cache_dir=str(cache)),
+            dict(working_dir=tmp_path / f"{n}d", cache_dir=str(cache)),
+        ]
+        said = []
+        for more in runs:
+            wf = type(
+                "W",
+                (MultiRunMetricsWorkflow,),
+                {
+                    "task": staticmethod(_scaled_by_pre_task),
+                    "pre_task": staticmethod(pre),
+                },
+            )
+            _, warned = _caught(wf().run, x=multirun([1, 2]), **more)
+            said.append([m for m in warned if m.startswith("resume/cache_dir:")])
+        assert said[0] == []
+        for [message] in said[1:]:
+            assert what in message
+        assert "A resume does not" in said[1][0]
+        assert "The sweep is kept out of cache_dir" in said[2][0]
+        assert "checkpoint" not in said[1][0]
+    assert not cache.exists() or not any(cache.iterdir())
+
+
+def test_a_run_without_a_pre_task_records_none(tmp_path):
+    """The default one is mushin's, whose source changes with its version."""
+    _run_with(None, tmp_path / "a")
+    _run_with(_setter(5), tmp_path / "b")
+    key = _resume.PRE_TASK_CODE
+    for wd, held in (("a", False), ("b", True)):
+        for cell in ("0", "1"):
+            [found] = (tmp_path / wd).rglob(f"{cell}/{_resume.STATUS_FILE}")
+            record = _resume.read_cell_status(found.parent)
+            assert (key in record["code_deps"]["places"]) == held
+    ran, values, _ = _run_with(None, tmp_path / "b", resume=True)
+    assert (ran, values) == ([1, 2], [1.0, 2.0])
+
+
+def test_cells_of_an_older_mushin_take_their_pre_task_on(tmp_path):
+    """Their records do not say what it was given: they are reused, and an edit
+    after that is seen."""
+    import json
+
+    _run_with(_setter(5), tmp_path)
+    for status in tmp_path.rglob(_resume.STATUS_FILE):
+        record = json.loads(status.read_text())
+        del record["code_deps"]["places"]
+        status.write_text(json.dumps(record))
+    assert _run_with(_setter(5), tmp_path, resume=True)[0] == []
+    assert _run_with(_setter(7), tmp_path, resume=True)[:2] == ([1, 2], [7.0, 14.0])

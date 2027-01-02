@@ -260,7 +260,10 @@ defaults of its parameters, but for one written as a literal (`lr=0.1`,
 `partial`'s arguments are, as it is when the run starts, a module by its
 name. A function, wherever it is found (closed over, a default, in a list
 or dict closed over, or bound by a `partial`), counts by its own code, its
-defaults and the values it closes over in turn. A task whose source no file holds
+defaults and the values it closes over in turn. A task that is an object of a
+class of yours, or a method of one (`Trainer(lr=0.1).fit`), counts by the
+object's attributes too. All of this holds for a `pre_task` as well
+(`functools.partial(seed_all, 0)`). A task whose source no file holds
 (a script piped to `python`, `python -c`, a function `exec` made) has no
 code fingerprint: a resume does not see an edit to it and reuses the cells
 a run of it computed, cells a run of a task with source recorded run again
