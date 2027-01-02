@@ -90,7 +90,8 @@ library, built on Hydra, that takes its place. One decorator turns a function in
 sweep returns a labeled \code{xarray.Dataset}. Run again with \code{resume=True}, the same script computes only the runs that are
 missing or whose settings or code have changed; some kinds of change, such as to a data file, it does not see. The same function runs in one process, in
 several local processes, or as jobs on a SLURM cluster. Each run leaves a record of its settings and
-code version, and a built-in comparison of methods warns when its default test has too few seeds to reach significance. We wrote one small study in \mushin{} (\MushinLines{} lines),
+code version, and a built-in comparison of methods warns when its default test has too few seeds to reach significance. The package also carries a guide
+for AI coding agents, which tells them how to write, run and report such an experiment. We wrote one small study in \mushin{} (\MushinLines{} lines),
 in \ComparedTools{} similar tools (\FewestLines{} to \MostLines{}) and in plain Python (\PlainLines{}), and tested them all.
 Of the \ReusingTools{} tools whose own skipping of finished runs we used, \StaleTools{} returned old results after an edit to the
 code, some by design. \mushin{} is open source under the MIT license, at \url{https://github.com/martinez-hub/mushin}.
@@ -137,7 +138,8 @@ The library is written for researchers and engineers who have a function that tr
 evaluates something and need its results over a grid. It does not ask how the model is
 trained: the function may call scikit-learn, PyTorch, a simulator or a web service.
 There is no server, account or
-database: the results are small text files in a folder.
+database: the results are small text files in a folder. If an AI agent writes your experiments, \mushin{} has a guide for it
+(Section~\ref{sec:agents}).
 
 \section{The problems it solves}
 \label{sec:problems}
@@ -336,6 +338,30 @@ program and of each project file that the function uses, and when and with what 
 \label{fig:record}
 \end{figure}
 
+\subsection{Letting a coding agent do it}
+\label{sec:agents}
+
+AI coding agents, such as Claude Code, Codex and Cursor, can write and run these sweeps too. \mushin{} carries the
+instructions they need: \code{python -m mushin guide} prints a guide written for them, and since it is part of the package, it
+is the guide of the version that is installed. To have an agent read it, put this in the file of instructions that the agent
+reads in your project, such as \code{AGENTS.md} or \code{CLAUDE.md}:
+\lstinputlisting[style=output]{tutorial/for_agents.txt}
+
+\noindent Then ask for the experiment in your own words, for example which of the classifiers in \code{models.py} is the most accurate. The
+guide gives the agent a program to adapt, and rules for the mistakes that waste hours or give wrong results:
+\begin{itemize}
+\item leave the user's function as it is, and sweep a new one that calls it;
+\item count the cells before computing any;
+\item use enough seeds for the number of methods, and do not choose a setting on the seeds that then test it;
+\item commit the code before the final run;
+\item run a long sweep in the background, look at its progress, and resume it if it stops;
+\item before reporting, check that every cell finished, and give corrected p-values, the size of each difference and the
+folder of the results.
+\end{itemize}
+For Claude Code, \mushin{}'s repository has a plugin that adds the same guide as a command, \code{/mushin:guide}. Our tests run the
+guide's example code. We have not measured whether agents do better work with it, and an agent can still be wrong, so read its
+program and its comparison as you would a colleague's; the records of Section~\ref{sec:record} are there for that too.
+
 \subsection{What else is in the package}
 
 The sweep is the core. Table~\ref{tab:extras} lists what surrounds it. None of it is needed to
@@ -358,8 +384,6 @@ over seeds and over items; \code{llm\_judge} turns a model that the user's code 
 function. & \code{eval} \\
 Configurations & The class \code{MultiRunMetricsWorkflow} sweeps an existing Hydra configuration, written in YAML or built
 with hydra-zen \citep{soklaski2022tools}. & \code{zen} for hydra-zen \\
-Guide for coding agents & \code{python -m mushin guide} prints instructions for an AI assistant
-that writes a sweep. & none \\
 \bottomrule
 \end{tabular}
 \caption{Optional parts of \mushin{}.}

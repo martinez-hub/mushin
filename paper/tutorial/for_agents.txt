@@ -1,0 +1,2 @@
+This project uses mushin: pip install "mushin-py[eval]". Before you write or
+change an experiment, run `python -m mushin guide` and follow what it prints.
