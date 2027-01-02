@@ -6348,6 +6348,48 @@ def _root_definitions(root, depth: int = 0):
             yield namespace, {cls.__qualname__.partition(".")[0]}, cls, depth
 
 
+@functools.lru_cache(maxsize=64)
+def _holds_python(file: str) -> bool:
+    """Whether ``file`` is a program's source, under any name: ``study`` that
+    starts with ``#!/usr/bin/env python``, not a ``.pyc`` or a notebook that
+    ``%run`` runs."""
+    import ast
+
+    if file.endswith(".py"):
+        return True
+    try:
+        ast.parse(Path(file).read_bytes())
+    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
+        return False
+    # Its JSON reads as Python where it holds no `null`, `true` or `false`.
+    return not file.endswith(".ipynb")
+
+
+def _runs_as_script(namespace: dict) -> bool:
+    """Whether the file with these globals was run, not imported: as
+    ``__main__``, or under a name that no import has for it
+    (``runpy.run_path``'s ``<run_path>``, a name given to
+    ``spec_from_file_location``), which a worker process cannot import either.
+
+    Only the process that loaded the file can tell. A worker that got a function
+    of it by value has globals with no ``__spec__`` at all, and the driver's entry
+    of the file (`driver_script_entries`)."""
+    import os
+
+    name, file = namespace.get("__name__"), namespace.get("__file__")
+    if not isinstance(name, str) or not isinstance(file, str):
+        return False
+    if name != "__main__":
+        if "__spec__" not in namespace:
+            return False
+        # `run_path` leaves None, which an import never does.
+        if namespace["__spec__"] is not None:
+            found = _find_file(name)
+            if found and os.path.realpath(found) == os.path.realpath(file):
+                return False
+    return _holds_python(file)
+
+
 def _definition_kind(namespace: dict) -> str | None:
     """What a function or class with these globals is defined in, as the keys
     of the record's entries say it: a driver ``script``, a ``notebook`` (no
@@ -6356,7 +6398,7 @@ def _definition_kind(namespace: dict) -> str | None:
     name, file = namespace.get("__name__"), namespace.get("__file__")
     if not isinstance(name, str):
         return None
-    if name == "__main__" and isinstance(file, str) and file.endswith(".py"):
+    if _runs_as_script(namespace):
         return None if _foreign_by_path(file, "__main__") else "script"
     if not isinstance(file, str):
         return "notebook"
@@ -6469,7 +6511,7 @@ def _driver_modules() -> list[str]:
     file, package = namespace.get("__file__"), namespace.get("__package__")
     if (
         not isinstance(file, str)
-        or not file.endswith(".py")
+        or not _holds_python(file)
         or _foreign_by_path(file, "__main__")
     ):
         return []
@@ -6575,7 +6617,7 @@ def _script_entries(
     (``given``), also where this process, a worker, cannot tell that a root is
     from there, else this process's own. Returns the names, as modules, of those
     that run as part of a package."""
-    taken = {file: entry for file, entry in given.items() if file.endswith(".py")}
+    taken = {file: entry for file, entry in given.items() if type(entry) is tuple}
     for file, (namespace, names, objects) in scripts.items():
         if file not in taken:
             digest, imports = _script_entry(file, namespace, names, objects)
@@ -6606,7 +6648,7 @@ def _target_entries(path: str, seeds: list[str], scripts: dict) -> None:
         if (
             len(parts) > 1
             and isinstance(file, str)
-            and file.endswith(".py")
+            and _holds_python(file)
             and not _foreign_by_path(file, "__main__")
         ):
             _, names, objects = scripts.setdefault(file, (namespace, set(), []))

@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from mushin._resume import (
+    _definition_kind,
     cell_project_record,
     changed_project_code,
     driver_script_entries,
@@ -778,24 +779,94 @@ def as_program(code, monkeypatch, file, package=None):
     return main.task, given, here
 
 
-def test_code_that_a_worker_could_not_read_runs_again_where_it_is_read(
-    code, monkeypatch
-):
-    """A program whose name does not end in `.py` has no entry in a worker. Its
-    place is the same, which said that nothing had changed: an edit returned the
-    old results at every later resume."""
+#: How a program runs under another name than an import has for its file:
+#: ``(file, __name__, what its globals hold of an import)``.
+PROGRAMS = {
+    "no ending": ("mushin_t_study", "__main__", {}),
+    "run_path": ("mushin_t_study.py", "<run_path>", {"__spec__": None}),
+    "run_path, named": ("mushin_t_study.py", "prog", {"__spec__": None}),
+    "from a path": ("mushin_t_study.py", "prog", {"__spec__": "a spec"}),
+}
+
+
+@pytest.mark.parametrize("file, name, held", PROGRAMS.values(), ids=PROGRAMS)
+def test_a_program_is_a_script_under_any_name(code, monkeypatch, file, name, held):
+    """A program that `runpy.run_path` runs had no entry in the record, and one
+    whose file does not end in `.py` had none in a worker, nor what either
+    imports: an edit to a helper returned the old results."""
+    helped = "from mushin_t_help import K\n\n" + TASK.format(bias=0)
+
+    def taken(file, k):
+        """The record of the program's cells, and that of a worker's."""
+        code.write("mushin_t_help.py", f"K = {k}\n")
+        code.write(file, helped)
+        code.forget()
+        program = types.ModuleType(name)
+        vars(program).update(held, __file__=str(code.root / file))
+        with monkeypatch.context() as patch:
+            if held != {"__spec__": "a spec"}:  # nothing registers that one
+                patch.setitem(sys.modules, name, program)
+            exec(compile(helped, program.__file__, "exec"), vars(program))
+            given = driver_script_entries((program.task, None))
+            here = project_fingerprints(program.task, scripts=given)
+        # What cloudpickle sends of a function's globals has no spec.
+        vars(program).pop("__spec__", None)
+        return here, in_a_worker(program.task, given, monkeypatch)
+
+    here, there = taken(file, 1)
+    assert here == there
+    assert set(here["code"]) == {"mushin_t_study (script)", "mushin_t_help (file)"}
+    edited = taken(file, 2)
+    assert edited[0] == edited[1]
+    assert changed_project_code(stored(here), edited[0]) == ["mushin_t_help (file)"]
+    (code.root / file).unlink()
+    renamed = taken(file.replace("study", "exp"), 1)
+    says = "mushin_t_study (script), now mushin_t_exp (script)"
+    assert changed_project_code(stored(here), renamed[1]) == [says]
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_an_imported_module_is_no_script(code, registered):
+    """Also once it is out of `sys.modules`, where its file is still found."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    code.forget()
+    task = importlib.import_module("mushin_t_tasks").task
+    if not registered:
+        code.forget()
+    assert _definition_kind(task.__globals__) == "file"
+
+
+@pytest.mark.parametrize(
+    "file, text",
+    [
+        ("study.pyc", b"\xcb\r\r\n\x00\x00"),
+        ("study.ipynb", b'{"cells": [], "metadata": {}}'),
+        ("study.ipy", b"%matplotlib inline\n"),
+        ("gone", None),
+    ],
+)
+def test_a_file_that_is_no_python_source_is_no_script(tmp_path, file, text):
+    if text is not None:
+        (tmp_path / file).write_bytes(text)
+    space = {"__name__": "__main__", "__file__": str(tmp_path / file)}
+    assert _definition_kind(space) != "script"
+
+
+def test_code_that_a_worker_could_not_read_runs_again_where_it_is_read(code):
+    """Its place is the same, which said that nothing had changed: an edit
+    returned the old results at every later resume."""
     records = []
     for bias in (0, 5):
-        code.write("mushin_t_study", TASK.format(bias=bias))
-        task, given, here = as_program(code, monkeypatch, "mushin_t_study")
-        records.append((here, in_a_worker(task, given, monkeypatch)))
-    (old, old_worker), (new, _) = records
-    assert old["places"] == old_worker["places"] == new["places"]
-    assert old["code"] and not old_worker["code"]
-    says = ["__main__ (file), which the cell's record does not name"]
-    assert changed_project_code(stored(old_worker), new) == says
-    assert changed_project_code(stored(old_worker), old) == says  # it cannot tell
-    assert changed_project_code(stored(old), old_worker) == []
+        code.write("mushin_t_tasks.py", TASK.format(bias=bias))
+        code.forget()
+        records.append(record_of(importlib.import_module("mushin_t_tasks").task))
+    old, new = records
+    unread = stored(old)
+    del unread["code"]["mushin_t_tasks (file)"]
+    says = ["mushin_t_tasks (file), which the cell's record does not name"]
+    assert changed_project_code(unread, new) == says
+    assert changed_project_code(unread, old) == says  # it cannot tell
+    assert changed_project_code(stored(old), unread) == []
 
 
 def test_a_pre_task_that_its_record_has_no_entry_of_is_an_edit(code):
