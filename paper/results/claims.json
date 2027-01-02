@@ -44,6 +44,7 @@
   "once the program has a new name, or the function has moved from it to another file, its cells are computed once more; in the file it moved to, an edit to any line is seen; a copy of the project in another folder reuses them",
   "once a file that was run is imported, one that was imported is run, or python pkg/study.py becomes python -m pkg.study, the cells are computed once more; either way an edit to code that the function names is seen",
   "a run under another command-line option that the function reads through a global reuses the cells, and warns; with the option passed to run they are computed, without a warning",
+  "python -m mushin guide prints, for the installed version, a guide for coding agents with the rules that Section 3 lists",
   "a program that imported a file before it was edited runs the old code, and its results are recorded as the new code's",
   "a SLURM job runs the code as it is when the job starts, and records the commit of when run was called"
  ]

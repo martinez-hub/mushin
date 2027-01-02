@@ -20,6 +20,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -766,6 +767,29 @@ def option(p):
         assert (code, cells) == (0, 2) and warning not in err, err
 
 
+def guide(p):
+    """python -m mushin guide prints, for the installed version, a guide for coding agents with the rules that Section 3 lists"""
+    code, out, err, _ = p.python("-m", "mushin", "guide")
+    assert code == 0, err
+    assert out.startswith(f"<!-- mushin {version('mushin-py')} -->\n"), out[:80]
+    out = " ".join(out.split())
+    for rule in (
+        "# Using mushin: a guide for AI coding agents",
+        "## A template experiment",
+        "Do not put `@mushin.sweep` on their function.",
+        "Check `num_cells` before every expensive run.",
+        "use at least 6 seeds for 2 methods, 7 for 3 and 8 for 4",
+        "**Choose on some seeds, test on others.**",
+        "**Commit before the final runs.**",
+        "start it in the background",
+        "then rerun with `resume=True`",
+        "Every cell of the grid completed",
+        "The report gives corrected p-values (`p_corrected`) and effect sizes",
+        "The report names the sweep's directory",
+    ):
+        assert rule in out, rule
+
+
 def killed_mean(p):
     """in a sweep that was killed the missing cells are NaN, which xarray's mean skips, and nothing warns"""
     p.edit(
@@ -930,7 +954,7 @@ CLAIMS = [
     collect_first,
     *(record_lost, own_comment, fixed_values, killed_mean, joined),
     for_its_effect,
-    *(moved, run_or_imported, option, open_program, waiting_job),
+    *(moved, run_or_imported, option, guide, open_program, waiting_job),
 ]
 
 

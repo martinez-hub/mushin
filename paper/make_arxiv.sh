@@ -15,6 +15,7 @@ latexmk -pdf -interaction=nonstopmode -halt-on-error mushin.tex
 tar --sort=name --mtime=2026-01-01 --owner=0 --group=0 --numeric-owner -cf - \
   mushin.tex mushin.bbl numbers.tex paper.bib figures/architecture.tex \
   tutorial/digits.py tutorial/analyze.py tutorial/cluster.py \
+  tutorial/for_agents.txt \
   results/tutorial/dataset.txt results/tutorial/killed.txt \
   results/tutorial/means.txt results/tutorial/compare.txt \
   results/tutorial/record.txt |
