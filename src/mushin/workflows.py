@@ -2944,6 +2944,9 @@ class _DeadJob(_FailedRun):
 
 #: What `_TaskRunner._settle` returns for a cell that must compute.
 _COMPUTE = object()
+#: What `_TaskRunner._reuse_prior` returns for a cell whose prior result is of
+#: the same files, with the run's functions defined elsewhere in them.
+_MOVED = object()
 
 
 class _SkippedRun:
@@ -5215,13 +5218,18 @@ class _TaskRunner:
             and status.get("run_id") == self.run_id
         )
 
-    def _cache_key(self, config_hash, deps) -> str | None:
+    def _cache_key(self, config_hash, deps, *, placed: bool = True) -> str | None:
         """The content-address for this cell: a hash of its resolved-config and
         task-source fingerprints and of the project code the cell reaches
-        (``deps``, its project-code record), or None if the first two are
-        unavailable (so an unresolvable cell is simply never cached). A cell
-        that reaches no project code keeps the two-part key, so its entries
-        from before the third part are still found."""
+        (``deps``, its project-code record: the code, and where the run's
+        functions are defined in it), or None if the first two are
+        unavailable (so an unresolvable cell is simply never cached).
+
+        Two records that a resume tells apart have two keys. The digests of the
+        code alone (``placed=False``, the key of mushin 0.23.4 and earlier, which
+        has no third part for a cell that reaches no project code) do not tell
+        which of its files the task is from, so entries under that key are read
+        (`_settle`) and none is written: a record that says no places says so."""
         if (
             not self.cache_dir
             or not self.cache_ok
@@ -5234,16 +5242,20 @@ class _TaskRunner:
                 # The project code could not be fingerprinted: no key would
                 # tell this code era from another, so the cache is not used.
                 return None
-            # A runner pickled by an earlier mushin walks nothing: its key is
-            # the two-part one that version used.
+            # A runner pickled by an earlier mushin walks nothing: it reads by
+            # the two-part key that version used.
             deps = {}
         import hashlib
+
+        from ._resume import compared_places
 
         payload = f"{config_hash}:{self.code_hash}"
         if deps.get("code"):
             # The code only: its digests read alike on every Python version
             # (for one exception, see `changed_project_code`).
             payload += ":" + json.dumps(deps["code"], sort_keys=True)
+        if placed:
+            payload += ":places:" + json.dumps(compared_places(deps), sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
     @staticmethod
@@ -5384,6 +5396,7 @@ class _TaskRunner:
         )
 
         # (1) resume short-circuit — before pre_task/instrument, only when resuming
+        moved = False
         if self.prior_manifest is not None:
             # Key the lookup on the CURRENT swept names, not the prior sweep's:
             # if the grid shape changed (an axis added/removed), the current
@@ -5396,7 +5409,8 @@ class _TaskRunner:
             )
             if reused is _COMPUTE:
                 return _COMPUTE, deps, None
-            if reused is not None:
+            moved = reused is _MOVED
+            if reused is not None and not moved:
                 return reused[0], deps, reused[1]
 
         # (1.4) content-addressed cache: reuse a cell computed under the same
@@ -5404,40 +5418,46 @@ class _TaskRunner:
         # fingerprints (not the combo/dir), so it survives a fresh working_dir.
         # The cache hit refreshes this job dir (metrics + completed status) so
         # the manifest and an offline load see a normal completed cell.
-        cache_key = self._cache_key(chash, deps)
-        if cache_key is not None:
+        # Then by the key of mushin 0.23.4 and earlier, which an entry that one
+        # wrote has: it does not tell where in that code the task was defined, so
+        # it is not taken where the resume above found just that to have changed.
+        for placed in (True,) if moved else (True, False):
+            cache_key = self._cache_key(chash, deps, placed=placed)
+            if cache_key is None:
+                break
             entry = read_cache_entry(Path(self.cache_dir) / cache_key)
-            if entry is not None:
-                cached, record = entry
-                combo = self._combo(cfg, self.swept_names)
+            if entry is None:
+                continue
+            cached, record = entry
+            combo = self._combo(cfg, self.swept_names)
 
-                def cache_hit(cached=cached, record=record, combo=combo):
-                    # 'running' first, as for a reuse (`_reuse`): the dir may
-                    # hold another cell's completed record, which a kill
-                    # between the two files must not leave beside this
-                    # cell's result.
-                    write_status(
-                        cwd, status="running", combo=combo, attempt=1, code_deps=deps
-                    )
-                    # The record of the run that computed the result, read
-                    # from the entry with its metrics; an entry from before
-                    # entries held one has none, and the dir then keeps none
-                    # either, rather than an earlier computation's.
-                    place_provenance(cwd, record)
-                    written = write_metrics_sidecar(cwd, cached)
-                    write_status(
-                        cwd,
-                        status="completed",
-                        combo=combo,
-                        attempt=1,
-                        code_deps=deps,
-                        metrics=written,
-                        # Computed by another cell's job, not this one's.
-                        submitit=None,
-                        reused="cache",
-                    )
+            def cache_hit(cached=cached, record=record, combo=combo):
+                # 'running' first, as for a reuse (`_reuse`): the dir may
+                # hold another cell's completed record, which a kill
+                # between the two files must not leave beside this
+                # cell's result.
+                write_status(
+                    cwd, status="running", combo=combo, attempt=1, code_deps=deps
+                )
+                # The record of the run that computed the result, read
+                # from the entry with its metrics; an entry from before
+                # entries held one has none, and the dir then keeps none
+                # either, rather than an earlier computation's.
+                place_provenance(cwd, record)
+                written = write_metrics_sidecar(cwd, cached)
+                write_status(
+                    cwd,
+                    status="completed",
+                    combo=combo,
+                    attempt=1,
+                    code_deps=deps,
+                    metrics=written,
+                    # Computed by another cell's job, not this one's.
+                    submitit=None,
+                    reused="cache",
+                )
 
-                return cached, deps, cache_hit
+            return cached, deps, cache_hit
 
         return _COMPUTE, deps, None
 
@@ -5453,9 +5473,10 @@ class _TaskRunner:
         one, the sweep is no longer one from before fingerprints, and a
         result that cannot be checked is not taken over one that was
         refused (its refusal is warned about, and the cell runs). None when
-        none is reused (the first refusal is warned about, in the job);
-        `_COMPUTE` for a cell the driver must not judge (strict, a
-        project-code record that lacks a file the prior names).
+        none is reused (the first refusal is warned about, in the job), or
+        `_MOVED` where the code of one has moved and its files' digests are
+        those of this run; `_COMPUTE` for a cell the driver must not judge
+        (strict, a project-code record that lacks a file the prior names).
 
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
@@ -5485,6 +5506,7 @@ class _TaskRunner:
 
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
+        moved = False  # whether only where its code is kept a record from it
         unchecked_ones = []  # records with no config fingerprint: legacy
         # Whether a record of the cell's own has a config fingerprint: then
         # the legacy ones are not reused (see the docstring).
@@ -5517,6 +5539,8 @@ class _TaskRunner:
             # record).
             changed_deps = changed_project_code(prior_deps, deps)
             deps_changed = bool(changed_deps)
+            if deps_changed and prior_deps["code"] == deps["code"]:
+                moved = True
             if strict and prior_deps is not None and not _covers(deps, prior_deps):
                 return _COMPUTE
             # No prior result can be shown to be this config's when this one
@@ -5617,7 +5641,7 @@ class _TaskRunner:
         if refusal is not None:
             # warn <- here <- _settle <- __call__ <- its caller
             warnings.warn(refusal, UserWarning, stacklevel=4)
-        return None
+        return _MOVED if moved else None
 
     def _reuse(self, cell_dir, key, prior, sc, chash, deps, cwd, write_status):
         """``(value, record)`` reusing the completed ``prior`` record in
@@ -5672,11 +5696,15 @@ class _TaskRunner:
                     "task code",
                     prior.get("code_hash") is None and kept["code_hash"] is not None,
                 ),
-                # `merge_project_records` keeps the prior's record when it
-                # has one, the very object, so any other is this run's.
+                # `merge_project_records` keeps the prior's entries when it
+                # has any, the very object, so any others are this run's.
                 (
                     "project code",
-                    merged is not None and merged is not prior.get("code_deps"),
+                    isinstance(merged, dict)
+                    and (
+                        not isinstance(prior.get("code_deps"), dict)
+                        or merged.get("code") is not prior["code_deps"].get("code")
+                    ),
                 ),
             )
             if taken
@@ -10614,9 +10642,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             without its main block and docstrings: an edit anywhere in it
             re-runs the cells, and a comment, a docstring or formatting does
             not (so neither does a prompt a decorator reads from a
-            docstring). The task function's own source is compared as text,
-            as before, so any edit to it re-runs its cells, a comment
-            included, and so are the values it closes over and the defaults
+            docstring). Code that moved counts as edited, once: the script or
+            module that defines the task (or ``pre_task``) has a new name, the
+            function is in another file, that file is started another way
+            (``python -m pkg.study`` for ``python study.py``), or a package
+            gained or lost an ``__init__.py`` with code in it. The task
+            function's own source is compared as text, as before, so any edit
+            to it re-runs its cells, a comment included, and so are the values it closes over and the defaults
             of its parameters that its source does not write as literals (a
             task a factory makes: ``def task(x, factor=scale)``), compared as
             a ``partial``'s arguments are, a function among any of them by its
@@ -10793,8 +10825,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             recomputing, so a cell computed in one sweep is free in another.
             Newly-computed cells are stored there. Complements ``resume`` (which
             reuses within a single ``working_dir``); a changed config value, an
-            edited task body or an edited project file is a cache miss. An
-            entry an earlier mushin wrote is recomputed once. Files are read
+            edited task body, an edited project file or code that moved is a
+            cache miss. An entry of mushin 0.23.4 or earlier does not say where
+            its code was: it is found while the files hold the same code. Files are read
             as they are on disk (see ``resume``): after editing a module in a
             running process, reload it (or restart) before using the cache, or
             the old code's results are stored under the new code's key. When

@@ -10,7 +10,7 @@ under the test's tmp_path."""
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import json
 import math
 import sys
@@ -149,15 +149,18 @@ _versions = st.tuples(
 )
 
 
-def _task_module(where: Path, version) -> types.ModuleType:
-    """A module defining `task` at the given version, imported from its own
-    file (the task's source is what its fingerprint reads)."""
+def _task_module(where: Path, version, name: str) -> types.ModuleType:
+    """The module ``name`` defining `task` at the given version, imported from
+    its own file (the task's source is what its fingerprint reads)."""
     scale, shift, comment = version
-    name = f"_regress_task_{uuid.uuid4().hex}"
-    (where / f"{name}.py").write_text(
+    file = _fresh(where) / f"{name}.py"
+    file.write_text(
         textwrap.dedent(_SOURCE).format(scale=scale, shift=shift, comment=comment)
     )
-    return importlib.import_module(name)
+    spec = importlib.util.spec_from_file_location(name, file)
+    sys.modules[name] = module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
@@ -168,8 +171,10 @@ def _task_module(where: Path, version) -> types.ModuleType:
 )
 @example(grid=[1, 2], before=(1, 0, "pass"), after=(2, 0, "pass"))
 @example(grid=[1], before=(1, 0, "pass"), after=(1, 0, "# tuned"))
+# The record of the module's file is the same: only the task's source tells.
+@example(grid=[1], before=(1, 0, "pass"), after=(1, 0, "pass  # same result"))
 def test_a_resume_after_the_task_was_edited_runs_the_edited_task(
-    tmp_path, monkeypatch, grid, before, after
+    tmp_path, grid, before, after
 ):
     """A resume after the task's source changed, in any way, gives what a
     fresh run of the edited task gives, and runs every cell; one whose
@@ -178,26 +183,25 @@ def test_a_resume_after_the_task_was_edited_runs_the_edited_task(
     Regression: 0.10.0 (b124eda, #122): an edited task body (same config, same
     swept values) was not re-run: the resume returned the old body's
     results."""
-    where = _fresh(tmp_path)
-    monkeypatch.syspath_prepend(str(where))
 
     def workflow(mod):
-        # Each version is its own module, so only the task's own source
-        # tells them apart: the project-code record of one module's file is
-        # never compared with another's.
         class Edited(MultiRunMetricsWorkflow):
             task = staticmethod(mod.task)
 
         return Edited()
 
-    old, new = _task_module(where, before), _task_module(where, after)
+    # One name for both versions: a task whose module has another name runs
+    # again whatever its source (tests/test_resume_moved_code.py).
+    name = f"_regress_task_{uuid.uuid4().hex}"
     try:
         wd = str(_fresh(tmp_path))
+        old = _task_module(tmp_path, before, name)
         _quietly(workflow(old).run, x=multirun(grid), working_dir=wd)
+        new = _task_module(tmp_path, after, name)
         wf = workflow(new)
         _quietly(wf.run, x=multirun(grid), working_dir=wd, resume=True)
     finally:
-        sys.modules.pop(old.__name__, None), sys.modules.pop(new.__name__, None)
+        sys.modules.pop(name, None)
     scale, shift, _ = after
     assert _values(wf) == [x * scale + shift for x in grid]
     assert new.CALLS == (grid if before != after else [])

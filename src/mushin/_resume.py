@@ -231,11 +231,6 @@ def write_cell_status(
     if status != "completed" and _hands_on(prior, combo, *ours, status=status):
         code_deps = joined_project_records(prior.get("code_deps"), code_deps)
     if code_deps is not None:
-        # Not where this run's task is defined, which only this run's
-        # comparisons read (`_record`). A damaged record can hand on one that
-        # is no dict.
-        if isinstance(code_deps, dict):
-            code_deps = {k: v for k, v in code_deps.items() if k != "roots"}
         payload["code_deps"] = code_deps
     _atomic_write_json(Path(cell_dir) / STATUS_FILE, payload)
 
@@ -1781,6 +1776,13 @@ def _find_file(name: str) -> str | None:
     """The file a module name denotes, without importing anything: the loaded
     module's, or the one the import system would load, walking a dotted name's
     packages (namespace packages included) by their directories."""
+    return _locate(name)[0]
+
+
+def _locate(name: str) -> tuple[str | None, bool]:
+    """``(file, folder)``: what `_find_file` says of module ``name``, and whether
+    the name was found to be a folder without an ``__init__.py`` (a namespace
+    package). A name this process cannot find is neither."""
     import importlib.util
     import os
     import sys
@@ -1788,18 +1790,22 @@ def _find_file(name: str) -> str | None:
     loaded = sys.modules.get(name)
     if loaded is not None:
         file = _module_attr(loaded, "__file__")
-        return file if isinstance(file, str) and file else None
+        if isinstance(file, str) and file:
+            return file, False
+        return None, _module_attr(loaded, "__path__") is not None
     parts = name.split(".")
     path = None
     spec = None
+    folder = False
     for i in range(len(parts)):
         dotted = ".".join(parts[: i + 1])
         if i > 0 and path is None:
             # The parent is a plain module, not a package: `from model import
             # train` names an attribute, and searching sys.path for `train`
             # would find an unrelated top-level file.
-            return None
+            return None, False
         loaded = sys.modules.get(dotted)
+        folder = False
         if loaded is not None:
             path = _module_attr(loaded, "__path__")
             spec = _module_attr(loaded, "__spec__")
@@ -1810,11 +1816,12 @@ def _find_file(name: str) -> str | None:
             try:
                 spec = importlib.util.find_spec(dotted)
             except Exception:  # noqa: BLE001 - a finder that raises
-                return None
+                return None, False
             if spec is None:
-                return None
+                return None, False
             if spec.origin is None and spec.submodule_search_locations is not None:
                 # A top-level namespace package: its directories on sys.path.
+                folder = True
                 path = [
                     os.path.join(e or os.curdir, dotted)
                     for e in sys.path
@@ -1827,13 +1834,14 @@ def _find_file(name: str) -> str | None:
         spec, portions = _find_in(dotted, list(path))
         if spec is None:
             if not portions:
-                return None
+                return None, False
             path = portions  # a namespace portion
+            folder = True
             continue
         path = spec.submodule_search_locations
     if spec is None or not spec.has_location or not spec.origin:
-        return None
-    return spec.origin
+        return None, folder
+    return spec.origin, False
 
 
 def _is_main_guard(node) -> bool:
@@ -3700,6 +3708,20 @@ NOTEBOOK_LATER_MODULES = "<notebook later modules>"
 #: The key, there too, of the project modules that a driver script which
 #: defines no root imports for their effect (`_driver_modules`).
 DRIVER_MODULES = "<driver modules>"
+
+#: The key, there too, of where the run's functions are defined
+#: (`_root_places`).
+ROOT_PLACES = "<root places>"
+
+#: The name in a record's ``places`` of each of the run's functions, in the
+#: order every caller gives them in, and of the config's ``_target_``
+#: classes that the driver script defines.
+ROOT_ROLES = ("task", "pre_task")
+TARGET_ROLE = "_target_"
+
+#: The name there of the list of packages that are folders without an
+#: ``__init__.py`` (`_plain_folders`).
+FOLDERS = "folders"
 
 #: IPython's own names in a kernel's namespace (its input and output history
 #: and helpers): they change with every cell and are never the task's code.
@@ -6250,22 +6272,13 @@ def _code_global_names(code) -> set[str]:
     return names
 
 
-def _root_entries(
-    root,
-    code: dict[str, str],
-    seeds: list[str],
-    scripts: dict,
-    depth: int = 0,
-    notebooks: dict | None = None,
-    own: dict | None = None,
-):
-    """Add what a root gives: the project modules to follow to ``seeds``, and, for a root defined in a
-    driver script, its top-level name and itself to ``scripts[file] =
-    (namespace, names, objects)``; for one defined where there is no file (a
-    notebook), itself to ``notebooks[id(namespace)] = (namespace, [(name,
-    root)])``. A partial's bound functions and classes, and a bound method's
-    function and class, are roots too. ``own``, when given, gets where each
-    root is defined, by the key of its entry (`_moved_code`)."""
+def _root_definitions(root, depth: int = 0):
+    """``(namespace, names, object, depth)`` for each function or class that a
+    root is or wraps, and for those that a partial or a bound method holds
+    (``depth`` 1 and up): the globals it is defined in, the top-level names there
+    that it starts from, and itself. A class says only its module's name, so in a
+    worker, whose ``__main__`` is the launcher's, one of the driver's script or
+    notebook has empty globals."""
     import sys
     import types
 
@@ -6274,65 +6287,127 @@ def _root_entries(
             # Its bound arguments are not compared (as on main); the code it
             # binds is followed.
             if depth < 2:
-                bound = [*layer.args, *(layer.keywords or {}).values()]
-                for value in _bound_callables(bound):
-                    _root_entries(
-                        value, code, seeds, scripts, depth + 1, notebooks, own
-                    )
+                for value in _bound_callables(
+                    [*layer.args, *(layer.keywords or {}).values()]
+                ):
+                    yield from _root_definitions(value, depth + 1)
             continue
         if type(layer) is types.MethodType:
             if depth < 2:
-                _root_entries(
-                    layer.__func__, code, seeds, scripts, depth + 1, notebooks, own
-                )
+                yield from _root_definitions(layer.__func__, depth + 1)
             # A class method is bound to its class (whose type is a metaclass).
             owner = layer.__self__
             layer = owner if issubclass(type(owner), type) else type(owner)
         if type(layer) is types.FunctionType:
-            namespace = layer.__globals__
             top = layer.__qualname__.partition(".")[0]
             # A lambda at the top of a script has no name to start from: the
             # globals its code reads instead.
-            tops = {top} if top.isidentifier() else _code_global_names(layer.__code__)
-            identity = layer
+            names = {top} if top.isidentifier() else _code_global_names(layer.__code__)
+            yield layer.__globals__, names, layer, depth
         else:
             cls = layer if isinstance(layer, type) else type(layer)
             module = sys.modules.get(getattr(cls, "__module__", ""), None)
             namespace = _module_attr(module, "__dict__") or {}
-            tops = {cls.__qualname__.partition(".")[0]}
-            identity = cls
-        name, file = namespace.get("__name__"), namespace.get("__file__")
-        if not isinstance(name, str):
-            continue
-        if name == "__main__" and isinstance(file, str) and file.endswith(".py"):
-            if not _foreign_by_path(file, "__main__"):  # not a launcher's module
-                _, names, objects = scripts.setdefault(file, (namespace, set(), []))
-                names |= tops
-                objects.append(identity)
-                stem, package = Path(file).stem, namespace.get("__package__")
-                key = f"{stem} (script)"
-                module = f"{package}.{stem}" if isinstance(package, str) else ""
-                _add_own(own, key, file, module.strip(".") or stem, tops)
-        elif not isinstance(file, str):
-            seeds.extend(_namespace_modules(namespace))  # a notebook
-            if notebooks is not None:
-                # Its name: `task.__mushin_task__` is @mushin.sweep's copy.
-                key = identity.__qualname__.removesuffix(".__mushin_task__")
-                _, held = notebooks.setdefault(id(namespace), (namespace, []))
-                held.append((key, identity))
-                _add_own(own, f"{key} (notebook)", None, None, ())
-        elif not _is_foreign_module(name, file):
-            seeds.append(name)
-            _add_own(own, f"{name} (file)", file, name, tops)
+            yield namespace, {cls.__qualname__.partition(".")[0]}, cls, depth
 
 
-def _add_own(own: dict | None, key: str, file, module, tops) -> None:
-    """Note in ``own`` (when given) that a root's entry is ``key``: the file
-    that defines it, the name that file has as a module, and the top-level
-    names in it that the roots start from."""
-    if own is not None:
-        held = own.setdefault(key, {"file": file, "module": module, "names": []})
-        held["names"] = sorted({*held["names"], *tops})
+def _definition_kind(namespace: dict) -> str | None:
+    """What a function or class with these globals is defined in, as the keys
+    of the record's entries say it: a driver ``script``, a ``notebook`` (no
+    file), a project module's ``file``. None for foreign code (an installed
+    package, a launcher's own ``__main__``), and where there are no globals."""
+    name, file = namespace.get("__name__"), namespace.get("__file__")
+    if not isinstance(name, str):
+        return None
+    if name == "__main__" and isinstance(file, str) and file.endswith(".py"):
+        return None if _foreign_by_path(file, "__main__") else "script"
+    if not isinstance(file, str):
+        return "notebook"
+    return None if _is_foreign_module(name, file) else "file"
+
+
+def _own_name(identity) -> str:
+    """The name a function or class was defined under: the decorated task's, for
+    ``task.__mushin_task__``, which is @mushin.sweep's copy of it."""
+    return identity.__qualname__.removesuffix(".__mushin_task__")
+
+
+def _script_package(namespace: dict) -> str | None:
+    """The package a script with these globals runs as part of (``python -m
+    pkg.run``), which the key of its entry (``run (script)``) does not name."""
+    package = namespace.get("__package__")
+    return package if isinstance(package, str) and package else None
+
+
+def _top_package(namespace: dict) -> str | None:
+    """The top-level package of the module with these globals."""
+    name = namespace.get("__name__")
+    return name.partition(".")[0] if isinstance(name, str) else None
+
+
+def _root_places(roots) -> dict[str, list]:
+    """Where the code of the run's functions ``roots`` is defined, for
+    `_moved_code`: ``{role: [[key, name, package], ...]}`` (`ROOT_ROLES`), for
+    each function and class that one is, wraps or holds. ``key`` is that of the
+    record's entry that covers it, ``name`` its own, and ``package`` the one that
+    a script runs as part of (`_script_package`), else None. What a root is and
+    wraps comes in that order; what it holds is sorted, since the arguments that
+    a partial binds can be written in any order.
+
+    Foreign code has a place, though no entry, where it is from the package of
+    the root's innermost function: an installed function that becomes another,
+    or none, is then seen, and a project that is installed and run from its
+    checkout in turn is in one place. Other foreign code (a library's decorator,
+    an activation function) has none, as a new version of a library can move it
+    about, and mushin's own (the ``pre_task`` of a run without one) has none."""
+    places: dict[str, list] = {}
+    for role, root in zip(ROOT_ROLES, roots, strict=False):
+        own: list = []
+        held: list = []
+        definitions = list(_root_definitions(root))
+        own_tops = [_top_package(space) for space, _, _, d in definitions if not d]
+        innermost = own_tops[-1] if own_tops else None
+        for namespace, _, identity, depth in definitions:
+            kind, name = _definition_kind(namespace), _own_name(identity)
+            if kind is None:
+                top = _top_package(namespace)
+                if top in (None, "mushin") or top != innermost:
+                    continue
+                kind = "file"
+            if kind == "script":
+                where = Path(namespace["__file__"]).stem
+            else:
+                where = name if kind == "notebook" else namespace["__name__"]
+            package = _script_package(namespace) if kind == "script" else None
+            place = [f"{where} ({kind})", name, package]
+            if place not in (*own, *held):
+                (held if depth else own).append(place)
+        if own or held:
+            places[role] = own + sorted(held, key=str)
+    return places
+
+
+def _root_entries(root, seeds: list[str], scripts: dict, notebooks: dict):
+    """Add what a root gives: the project modules to follow to ``seeds``, and,
+    for a root defined in a driver script, its top-level name and itself to
+    ``scripts[file] = (namespace, names, objects)``; for one defined where there
+    is no file (a notebook), itself to ``notebooks[id(namespace)] = (namespace,
+    [(name, root)])``. A partial's bound functions and classes, and a bound
+    method's function and class, are roots too (`_root_definitions`)."""
+    for namespace, tops, identity, _ in _root_definitions(root):
+        kind = _definition_kind(namespace)
+        if kind == "script":
+            _, names, objects = scripts.setdefault(
+                namespace["__file__"], (namespace, set(), [])
+            )
+            names |= tops
+            objects.append(identity)
+        elif kind == "notebook":
+            seeds.extend(_namespace_modules(namespace))
+            _, held = notebooks.setdefault(id(namespace), (namespace, []))
+            held.append((_own_name(identity), identity))
+        elif kind == "file":
+            seeds.append(namespace["__name__"])
 
 
 def _script_entry(file: str, namespace: dict, names, objects) -> tuple[str, list]:
@@ -6372,13 +6447,17 @@ def driver_script_entries(roots) -> dict:
     the driver when a run starts: ``{file: (digest, imports, package)}``, and
     for roots defined in a notebook ``{NOTEBOOK_ENTRIES: {key: digest},
     NOTEBOOK_MODULES: [module, ...], NOTEBOOK_LATER_MODULES: [module, ...]}``
-    (``_notebook_record``; no script path can be those keys), and where the
+    (``_notebook_record``; no script path can be those keys), where the
     driver script defines none of them ``{DRIVER_MODULES: [module, ...]}``
-    (``_driver_modules``). A
+    (``_driver_modules``), and always ``{ROOT_PLACES: places}``
+    (``_root_places``; ``roots`` are the task and ``pre_task``, which may be
+    None). A
     parallel worker runs the driver's pickled script functions, so the
     driver's view of the script is the one that runs; the runner ships these
     to every cell, so an edit to the script while the sweep runs is not
-    mistaken for the code its cells ran. Empty when they cannot be taken."""
+    mistaken for the code its cells ran, and a class of the script or the
+    notebook is recorded, which a worker cannot find (`_root_definitions`).
+    Empty when they cannot be taken."""
     # A kernel is one long process, and a resume is where a missed edit
     # costs: warn about the notebook record on every run. (Python's own
     # once-per-place memory does not hide the repeat: it is cleared whenever
@@ -6392,18 +6471,24 @@ def driver_script_entries(roots) -> dict:
     _MODULES_UNRECORDED_WARNED.clear()
     _TARGET_UNRECORDED_WARNED.clear()
     try:
-        code: dict[str, str] = {}
         seeds: list[str] = []
         scripts: dict = {}
         notebooks: dict = {}
         for root in roots:
             if root is not None:
-                _root_entries(root, code, seeds, scripts, notebooks=notebooks)
-        out: dict = {}
+                _root_entries(root, seeds, scripts, notebooks)
+        places = _root_places(roots)
+        out: dict = {ROOT_PLACES: places}
+        packaged = []
         for file, (namespace, names, objects) in scripts.items():
             digest, imports = _script_entry(file, namespace, names, objects)
-            package = namespace.get("__package__")
-            out[file] = (digest, imports, package if isinstance(package, str) else None)
+            package = _script_package(namespace)
+            out[file] = (digest, imports, package)
+            if package:
+                packaged.append(f"{package}.{Path(file).stem}")
+        # A worker that runs in another directory may not find these.
+        if folders := _plain_folders(packaged):
+            places[FOLDERS] = folders
         if notebooks:
             # A worker gets notebook code by value, without its cells' text:
             # the driver's entries are what its cells record.
@@ -6422,31 +6507,49 @@ def driver_script_entries(roots) -> dict:
             "so each cell records that code as its own process reads it: a "
             "worker records the script as it is on disk when the worker starts "
             "(an edit while the sweep runs is recorded as the code its cells "
-            "ran), and a notebook's code not at all; use a fresh working_dir "
-            "after editing it.",
+            "ran), and a notebook's code not at all, nor where the code is "
+            "defined; use a fresh working_dir after editing or moving it.",
             stacklevel=3,
         )
         return {}
 
 
+def _plain_folders(modules) -> list[str]:
+    """The packages that the project modules ``modules`` are in, at any depth,
+    which are folders without an ``__init__.py``. Such a package has no entry, and
+    nor has one whose file the record left out (a bound, a file that cannot be
+    read) or that this process cannot find (a worker in another directory), so
+    only this tells that it has gained one since (`_moved_code`)."""
+    packages = {
+        ".".join(parts[:depth])
+        for parts in (module.split(".") for module in modules)
+        for depth in range(1, len(parts))
+    }
+    return sorted(package for package in packages if _locate(package)[1])
+
+
 def _script_entries(
     scripts: dict, code: dict[str, str], seeds: list[str], given: dict
-) -> None:
-    """The entry for each driver script a root or a target is defined in (the
-    driver's, from ``given``, when it took one), and the project modules its
-    counted code imports."""
+) -> list[str]:
+    """The entry for each driver script a root or a target is defined in, and the
+    project modules its counted code imports: every one the driver took
+    (``given``), also where this process, a worker, cannot tell that a root is
+    from there, else this process's own. Returns the names, as modules, of those
+    that run as part of a package."""
+    taken = {file: entry for file, entry in given.items() if file.endswith(".py")}
     for file, (namespace, names, objects) in scripts.items():
-        if file in given:
-            digest, imports, package = given[file]
-        else:
+        if file not in taken:
             digest, imports = _script_entry(file, namespace, names, objects)
-            package = namespace.get("__package__")
-            package = package if isinstance(package, str) else None
+            taken[file] = (digest, imports, _script_package(namespace))
+    modules = []
+    for file, (digest, imports, package) in taken.items():
         code[f"{Path(file).stem} (script)"] = digest
         if package:
             # `python -m pkg.run` runs `pkg/__init__.py` before the script.
             seeds.append(package)
+            modules.append(f"{package}.{Path(file).stem}")
         seeds.extend(_resolved(imports, "__main__", False, package=package))
+    return modules
 
 
 def _target_entries(path: str, seeds: list[str], scripts: dict) -> None:
@@ -6520,22 +6623,27 @@ _FAILURE_WARNED: list = []
 def _record(roots, targets=(), scripts_given=None) -> dict:
     """The record for ``roots`` (functions, partials, classes) and ``_target_``
     strings ``targets``, with the driver's script entries ``scripts_given``
-    (see ``driver_script_entries``); raises when it cannot be taken."""
+    (see ``driver_script_entries``; None where this process is the driver);
+    raises when it cannot be taken.
+
+    ``places`` says where the roots are defined (`_root_places`), and which
+    packages are `FOLDERS`. Only the driver can tell the first: where its entries
+    do not say (they could not be taken, or an earlier mushin's driver pickled the
+    runner), the record has no places, as that mushin's had none."""
     import sys
 
     code: dict[str, str] = {}
     seeds: list[str] = []
     scripts: dict = {}
     notebooks: dict = {}
-    own: dict = {}
+    given = scripts_given or {}
     for root in roots:
         if root is not None:
-            _root_entries(root, code, seeds, scripts, notebooks=notebooks, own=own)
+            _root_entries(root, seeds, scripts, notebooks)
     for target in targets:
         _target_entries(target, seeds, scripts)
-    _script_entries(scripts, code, seeds, scripts_given or {})
-    if notebooks:
-        given = scripts_given or {}
+    packaged = _script_entries(scripts, code, seeds, given)
+    if notebooks or NOTEBOOK_ENTRIES in given:
         notebook = given.get(NOTEBOOK_ENTRIES)
         modules, later = given.get(NOTEBOOK_MODULES), given.get(NOTEBOOK_LATER_MODULES)
         if type(notebook) is not dict:
@@ -6551,7 +6659,7 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
         seeds[:0] = modules
     else:
         later = []
-    driver = (scripts_given or {}).get(DRIVER_MODULES)
+    driver = given.get(DRIVER_MODULES)
     seeds += driver if type(driver) is list else []
     # Two passes: the first is main's seeds in main's order, so it keeps what
     # main's record kept; the second, with what is left of the bound, what
@@ -6578,20 +6686,24 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
             "that point may go unnoticed; use a fresh working_dir after editing one.",
             stacklevel=3,
         )
-    return {
+    record: dict = {
         "python": f"{sys.version_info[0]}.{sys.version_info[1]}",
         "code": code,
-        # For `changed_project_code` in this run; no cell's file keeps it
-        # (`write_cell_status`).
-        "roots": {key: where for key, where in own.items() if key in code},
     }
+    places = _root_places(roots) if scripts_given is None else given.get(ROOT_PLACES)
+    if isinstance(places, dict):
+        files = [k.removesuffix(" (file)") for k in code if k.endswith(" (file)")]
+        found = _plain_folders([*packaged, *files])
+        folders = sorted({*found, *places.get(FOLDERS, [])})
+        record["places"] = {**places, FOLDERS: folders} if folders else places
+    return record
 
 
 def project_fingerprints(fn, *more, scripts=None) -> dict | None:
     """What the project code a task can run looks like now, as recorded in
-    each cell's status sidecar: ``{"python": "3.11", "code": {key: hash}}``,
-    and ``roots``, which the sidecar does not keep: where the task is defined,
-    for `changed_project_code`.
+    each cell's status sidecar: ``{"python": "3.11", "code": {key: hash},
+    "places": {role: [[key, name, package], ...]}}``, the last saying where the
+    task and ``pre_task`` are defined (`_root_places`).
 
     Every project file the task's module imports, directly or through other
     project files, at any depth (imports inside functions included), and the
@@ -6649,10 +6761,10 @@ _ROOT_RECORDS: dict[str, dict | None] = {}
 _ROOT_RECORDS_MAX = 64
 
 
-#: Each ``_target_``'s entries per (run token, target), in this process: every
-#: cell of a sweep that names the same classes shares them. Bounded like the
-#: roots' records.
-_TARGET_RECORDS: dict[tuple[str, str], dict[str, str]] = {}
+#: Each ``_target_``'s entries, places and folders per (run token, target), in this
+#: process: every cell of a sweep that names the same classes shares them.
+#: Bounded like the roots' records.
+_TARGET_RECORDS: dict[tuple[str, str], tuple[dict, list, list]] = {}
 _TARGET_RECORDS_MAX = 4096
 
 
@@ -6664,7 +6776,10 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
     ``cfg`` may be the config already resolved by ``resolved_config``.
     ``scripts`` are the driver's script entries (``driver_script_entries``).
     A target in the driver script gets its own key, ``"<script>:<name>
-    (script)"``, so it never replaces the roots' entry for that script."""
+    (script)"``, so it never replaces the roots' entry for that script, and its
+    place (as `_root_places` has them, under `TARGET_ROLE`)."""
+    import sys
+
     if token in _ROOT_RECORDS:
         base = _ROOT_RECORDS[token]
     else:
@@ -6678,15 +6793,19 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
     targets = _config_targets(cfg) if cfg is not None else []
     if not targets:
         return base
-    code = dict(base["code"])
+    code, placed, folders = dict(base["code"]), [], set()
     for target in targets:
-        entries = _TARGET_RECORDS.get((token, target))
-        if entries is None:
+        taken = _TARGET_RECORDS.get((token, target))
+        if taken is None:
+            entries: dict = {}
+            theirs: list = []
+            plain: list = []
             try:
-                record = _record((), [target])["code"]
+                record = _record((), [target])
+                plain = record["places"].get(FOLDERS, [])
                 parts = target.split(".")
-                entries = {}
-                for k, v in record.items():
+                for key, v in record["code"].items():
+                    k = key
                     if k.endswith(" (script)") and len(parts) > 1:
                         k = k.replace(" (script)", f":{parts[1]} (script)")
                     # Only what the roots' record lacks, by the key as it is
@@ -6696,14 +6815,24 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
                     # holds no second copy of the roots'.
                     if k not in base["code"]:
                         entries[k] = v
+                        if k != key:
+                            main = _module_attr(sys.modules["__main__"], "__dict__")
+                            theirs.append([k, parts[1], _script_package(main)])
             except Exception as error:  # noqa: BLE001 - the roots' record stands; warned
-                entries = {}
+                entries, theirs, plain = {}, [], []
                 _warn_target_unrecorded(target, error)
             while len(_TARGET_RECORDS) >= _TARGET_RECORDS_MAX:
                 _TARGET_RECORDS.pop(next(iter(_TARGET_RECORDS)))
-            _TARGET_RECORDS[(token, target)] = entries
-        code.update(entries)
-    return {**base, "code": code}
+            taken = _TARGET_RECORDS[(token, target)] = (entries, theirs, plain)
+        code.update(taken[0])
+        placed += taken[1]
+        folders.update(taken[2])
+    record = {**base, "code": code}
+    if "places" in base:
+        folders.update(base["places"].get(FOLDERS, []))
+        more = {TARGET_ROLE: placed, FOLDERS: sorted(folders)}
+        record["places"] = base["places"] | {k: v for k, v in more.items() if v}
+    return record
 
 
 #: The ``_target_`` strings `cell_project_record` warned it could not
@@ -6736,16 +6865,24 @@ def merge_project_records(prior, current):
     in one process only). A cell with no record (written before the field)
     takes the current one, the code its result is accepted under from now
     on: a later resume under other code runs it rather than reuse it
-    unchecked again. The resume warns that it took it on (`_reuse`)."""
-    if isinstance(prior, dict) and isinstance(prior.get("code"), dict):
+    unchecked again. The resume warns that it took it on (`_reuse`). So does
+    a record with no places (mushin 0.23.4 and earlier) take the current ones,
+    without a word: `_moved_code` found the code where that record has it, and
+    the next move is then seen whole."""
+    if not isinstance(prior, dict) or not isinstance(prior.get("code"), dict):
+        return current if current is not None else prior
+    places = current.get("places") if isinstance(current, dict) else None
+    if isinstance(prior.get("places"), dict) or not isinstance(places, dict):
         return prior
-    return current if current is not None else prior
+    return {**prior, "places": places}
 
 
 def joined_project_records(prior, current):
     """``current`` with the entries only ``prior`` has: the record of a cell
-    whose checkpoints were written under either (`write_cell_status`). The one
-    that is a record, when the other is none."""
+    whose checkpoints were written under either (`write_cell_status`), in the
+    places of ``current``, which `_moved_code` found to be ``prior``'s too, or in
+    ``prior``'s where ``current`` says none. The one that is a record, when the
+    other is none."""
     records = [
         r
         for r in (prior, current)
@@ -6753,140 +6890,213 @@ def joined_project_records(prior, current):
     ]
     if len(records) < 2:
         return records[0] if records else current
-    return {**current, "code": {**prior["code"], **current["code"]}}
+    return {**prior, **current, "code": {**prior["code"], **current["code"]}}
+
+
+def compared_places(record: dict) -> dict[str, list] | None:
+    """The places of ``record`` that `_moved_code` compares as such: all but
+    `FOLDERS`, whose change shows in the entries. None where it says none."""
+    places = record.get("places")
+    if not isinstance(places, dict):
+        return None
+    return {role: held for role, held in places.items() if role != FOLDERS}
+
+
+def _placed(record: dict, role: str, package: bool = True) -> list[tuple[str, str]]:
+    """The places ``record`` has for ``role`` (`_root_places`), each as
+    ``(entry, name)``, the entry's key with the ``package`` a script runs as part
+    of: ``pkg.run (script)``. What a damaged record holds in place of one is none."""
+    places = record.get("places")
+    held = places.get(role) if isinstance(places, dict) else None
+    return [
+        (f"{p[2]}.{p[0]}" if package and p[2] else f"{p[0]}", f"{p[1]}")
+        for p in (held if isinstance(held, list) else [])
+        if isinstance(p, list) and len(p) == 3
+    ]
+
+
+def _moved(old: list, new: list) -> str | None:
+    """What a warning says of the entries ``old``, whose place ``new`` took."""
+    gone = ", ".join(x for x in dict.fromkeys(old) if x not in new)
+    came = ", ".join(x for x in dict.fromkeys(new) if x not in old)
+    if gone and came:
+        return f"{gone}, now {came}"
+    if came:
+        return f"{came}, which the cell's record does not name"
+    return f"{gone}, no longer where the run's functions are" if gone else None
 
 
 @functools.cache
 def _no_code() -> str:
-    """The digest of a file that holds no code (`_parsed`)."""
+    """The digest of a file that holds no code."""
     import ast
 
-    return _short_hash(_canonical_dump(ast.parse("")).encode())
+    return _short_hash(_canonical_dump(ast.Module(body=[], type_ignores=[])).encode())
 
 
-def _as_module(key: str, digest: str, where) -> tuple[str, str] | None:
-    """The entry that the driver script of root entry ``key`` has as a module:
-    its key and digest. None when the file no longer gives ``digest``, the entry
-    the run took (it was edited since), and for a root with no file (a
-    notebook)."""
-    try:
-        path = Path(where["file"])
-        if _script_digest(path, frozenset(where["names"]))[0] != digest:
-            return None
-        return f"{where['module']} (file)", _parsed(path)[0]
-    except Exception:  # noqa: BLE001 - not comparable under another name, so the cell runs
-        return None
-
-
-def _unmatched(entries: dict[str, str], others) -> list[str]:
-    """The keys of ``entries`` whose digest no one of ``others`` has, each of
-    which stands for one entry."""
-    left = list(others)
-    keys = []
-    for key, digest in entries.items():
-        if digest in left:
-            left.remove(digest)
-        else:
-            keys.append(key)
-    return keys
-
-
-def _moved_code(prior: dict, code: dict, roots) -> list[str]:
-    """The entries of ``code`` that ``prior`` holds under no name they can be
-    compared by, where the code that runs has moved since: an entry names its
-    file, so once a file has a new name none of it is compared on the keys two
-    records share, neither what was edited with the move nor any later edit.
-
-    - The file a root (the task, ``pre_task``) is defined in, that ``prior``
-      does not name: it was renamed, the root was moved to it, or it ran as a
-      script and is imported now, or the reverse. It is unchanged if ``prior``
-      holds its digest as what it is, a module's or a script's.
-
-      A script and a module are not one computation: an import runs the whole
-      file, in each worker process too, where a script's own steps run in the
-      driver alone. So one is taken for the other only where the file reaches
-      no other project file with code, which it could change (a model that it
-      registers), and then a module only if the script held no more than what
-      counted, and a script by the whole file, where ``prior`` has it under
-      its name as a module, else by its digest as either. A script's name says
-      nothing: `study.py` and the `lib/study.py` that its task moved to are
-      both ``study (script)``.
-    - Then also the files that the root's file reaches. Those that ``prior``
-      does not name and those of its files that are gone are matched one to
-      one by their digests: a package's files name each other by relative
-      imports, so none is edited when the package gets a new name. One with no
-      match was edited, added or dropped. One with no code (an empty
-      ``__init__.py``) is an edit only if it held some. A file may be left
-      over that is there under another name: a cell that failed twice records
-      the names of both attempts (`joined_project_records`). A script that is
-      gone defined the task, so it is matched too.
-    - So too where the script kept its name (`python -m one.run`, then
-      `python -m two.run`), if files of both kinds are left: one that is only
-      new, or only gone, may be one that only one way to run the script
-      imports (a package's ``__init__.py``, which `python one/run.py` does not
-      run), or that an earlier mushin did not record.
-    - A ``_target_`` in the driver script (``run:Net (script)``), which the
-      config names without the script's name: compared with the one of the
-      same name that is gone."""
-    # What a damaged record holds in place of a digest matches none.
-    prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
-    files = {k: digest for k, digest in prior.items() if k.endswith(" (file)")}
-    scripts = {
-        k: digest
-        for k, digest in prior.items()
-        if k.endswith(" (script)") and ":" not in k
-    }
+def _changed_folders(prior: dict, current: dict) -> list[str]:
+    """What `_moved_code` says of the packages that gained or lost their
+    ``__init__.py`` between the two records: one that is a plain folder in either
+    (`_plain_folders`) and has an entry in the other. Importing what is in it runs
+    that file, or ran it. One without code is as good as none."""
     empty = _no_code()
-    moved = [key for key in roots if key in code and key not in prior]
-    changed: list[str] = []
-    taken: list[str] = []  # the digests of the moved roots' files, as either
-    for key in moved:
-        name, whole = _as_module(key, code[key], roots[key]) or (None, code[key])
-        either = {code[key], whole}
-        taken += either
-        alone = not any(
-            k.endswith(" (file)") and k != key and digest != empty
-            for k, digest in code.items()
-        )
-        if key.endswith(" (file)"):
-            same = code[key] in files.values() or (
-                alone and code[key] in scripts.values()
+    changed = []
+    for one, other, says in (
+        (prior, current, "which the cell's record does not name"),
+        (current, prior, "which is no longer there"),
+    ):
+        places = one.get("places")
+        folders = places.get(FOLDERS) if isinstance(places, dict) else None
+        for folder in folders if isinstance(folders, list) else []:
+            entry = f"{folder} (file)"
+            if other["code"].get(entry, empty) != empty:
+                changed.append(f"{entry}, {says}")
+    return changed
+
+
+def _unrecorded(prior: dict, current: dict) -> list[str]:
+    """The entries of the run's functions that ``current`` has and ``prior`` has
+    not: the process that computed the cell could not read that code (a
+    notebook's `%%time` cell, a program whose name does not end in ``.py``, a
+    module that only the driver finds), so its place says nothing of an edit."""
+    return sorted(
+        {
+            place[0]
+            for role in ROOT_ROLES
+            for place in current["places"].get(role, [])
+            if place[0] in current["code"] and place[0] not in prior["code"]
+        }
+    )
+
+
+def _swapped_files(prior: dict, current: dict) -> list[str]:
+    """The project files that one record names and the other does not, where each
+    names one: a file took another's place under code that reads the same
+    (``try: from fast import K``, whose ``except ImportError:`` took ``slow``).
+    A change unless none of them holds code.
+
+    Files only new, or only gone, can be modules that one process alone finds, or
+    that an earlier mushin did not record. And only where the driver script
+    defines some of what the cell runs, whose digest then covers what the script
+    imports: else the record also has what the program imports for its effect
+    (`_driver_modules`), and two programs that share a task module would compute
+    each other's cells again in turn."""
+    if not any(k.endswith(" (script)") for k in current["code"]):
+        return []
+    had, now = (
+        {k for k in each["code"] if k.endswith(" (file)")} for each in (prior, current)
+    )
+    went, came = sorted(had - now), sorted(now - had)
+    digests = [prior["code"][k] for k in went] + [current["code"][k] for k in came]
+    if not went or not came or {*digests} == {_no_code()}:
+        return []
+    return [f"{', '.join(went)}, now {', '.join(came)}"]
+
+
+def _moved_since_unplaced(prior: dict, current: dict) -> list[str]:
+    """`_moved_code` where the cell's record says no places (mushin 0.23.4 and
+    earlier): by the entries that it has. Where this finds no change, nor does the
+    next resume, for which the record has taken on the places of ``current``
+    (`merge_project_records`).
+
+    The code is where it was if the record names its entry, unless the record
+    is of code in a script or a notebook and none of this run's is in one. The
+    upgrade alone is no reason to run a cell again, so what such a record cannot
+    tell is left: a function moved to a module that its cells already used, a
+    ``pre_task`` that became another of its file, and a script run as part of
+    another package where neither package has an ``__init__.py``.
+
+    Some records have no entry of code that did not move, as a worker process
+    could not find it: a class of the script or notebook that the function is an
+    object or a method of, or that a partial binds, and the package of a script
+    whose worker ran in another directory. An edit to that code went unnoticed.
+    Its cells run again once, and the new record has it."""
+    held, code = prior["code"], current["code"]
+    ran, runs = (
+        {k for k in each if k.endswith((" (script)", " (notebook)")) and ":" not in k}
+        for each in (held, code)
+    )
+    places = [
+        place
+        for role in ROOT_ROLES
+        for place in current["places"].get(role, [])
+        if place[0] in code
+    ]
+    new = {key for key, _, _ in places}
+    old = {k for k in held if k in new}
+    if not runs:
+        # Else `old` has what the record names of it: a notebook's entries are
+        # its helpers' too, and a failed cell's record can name the scripts of
+        # two attempts (`joined_project_records`).
+        old |= ran
+    says = _moved(sorted(old), sorted(new))
+    if says:
+        return [says]
+    # A script that was run as part of another package, or of none, which no entry
+    # of its own names: that package's always was recorded.
+    packages = {f"{package} (file)" for _, _, package in places}
+    return _swapped_files(prior, current) or [
+        f"{entry}, which the cell's record does not name"
+        for entry in sorted(packages & code.keys() - held.keys())
+    ]
+
+
+def _moved_code(prior: dict, current: dict) -> list[str]:
+    """What of the code ``current`` records is not in the place ``prior`` has
+    it in: the task, ``pre_task`` and what either wraps or a partial binds (a
+    file that got a new name, a function moved to another file, a script that is
+    imported now or the reverse, or that is run as part of another package or of
+    none), a ``_target_`` class of the driver script under a new script name, and a
+    package that gained or lost its ``__init__.py`` (`_changed_folders`).
+
+    An entry names its file, so what moved is under no name both records have,
+    and a digest cannot tell whether it computes the same. A script's covers
+    only what the task reads in it, and a module's the whole file, which an
+    import runs, in each worker process too, where a script's own lines run in
+    the driver alone; and a new place can run a package's ``__init__.py``, or
+    another ``if __name__ == "__main__":`` block. mushin 0.23.3 and 0.23.4
+    compared the digests anyway, by rules that missed an edit in each review
+    they had. So a move is a change, whatever the files hold. A place is a name
+    and not a path: the whole project can be somewhere else (another checkout, a
+    cluster's copy), and a file under the name it had is compared by that name.
+
+    The places are compared for each of the run's functions: a ``pre_task`` in
+    the task's own file is not in the entries' names, and two functions that
+    traded files have the entries they had. Code that is in its place and that
+    the cell's record has no entry of is a change too (`_unrecorded`), and so are
+    files that took others' place under it (`_swapped_files`). A record from
+    mushin 0.23.4 or earlier says no places (`_moved_since_unplaced`)."""
+    if not isinstance(current.get("places"), dict):
+        return []
+    unplaced = not isinstance(prior.get("places"), dict)
+    if unplaced:
+        changed = _moved_since_unplaced(prior, current)
+        targets = [(k, k.partition(":")[2].split(" ")[0]) for k in prior["code"]]
+    else:
+        changed = []
+        targets = _placed(prior, TARGET_ROLE)
+        for role in ROOT_ROLES:
+            old, new = _placed(prior, role), _placed(current, role)
+            if old == new:
+                continue
+            says = (
+                _moved([entry for entry, _ in old], [entry for entry, _ in new])
+                or _moved(*([f"{n} in {e}" for e, n in each] for each in (old, new)))
+                or "its functions, now wrapped in another order"
             )
-        elif name in files:
-            same = alone and files[name] == whole
-        else:
-            same = code[key] in scripts.values() or (
-                alone and not either.isdisjoint(files.values())
-            )
-        if not same:
-            changed.append(
-                key
-                if name in files
-                else f"{key}, which the cell's record does not name"
-            )
-    gone = {k: digest for k, digest in prior.items() if k not in code}
-    old = {k: digest for k, digest in gone.items() if k in files}
-    old = {k: old[k] for k in _unmatched(old, taken)}  # no root's file before
-    new = {k: d for k, d in code.items() if k not in prior and k not in roots}
-    now = {k: digest for k, digest in new.items() if k.endswith(" (file)")}
-    added = _unmatched(now, old.values())
-    dropped = _unmatched(old, now.values())
-    in_script = any(k.endswith(" (script)") for k in code)
-    if moved or (in_script and added and dropped):
-        changed += [k for k in added if now[k] != empty]
-        if not changed:  # else the edited file's old name says nothing more
-            held = {empty, *taken, *now.values()}
-            lost = [
-                k for k in dropped if old[k] not in held or (added and old[k] != empty)
-            ]
-            if moved:
-                lost += [k for k in gone if k in scripts and gone[k] not in taken]
-            changed += [f"{k}, which is gone" for k in lost]
-    for k in new:
-        script, colon, name = k.partition(":")
-        same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]
-        if same and code[k] not in same:
-            changed.append(k)
+            changed.append(says if role == "task" else f"{role}: {says}")
+        if not changed:
+            changed = [
+                f"{entry}, which the cell's record does not name"
+                for entry in _unrecorded(prior, current)
+            ] or _swapped_files(prior, current)
+    changed += _changed_folders(prior, current)
+    # A `_target_` only counts where both records have one of its name: a
+    # worker process cannot read the driver script's.
+    for entry, name in _placed(current, TARGET_ROLE, package=not unplaced):
+        others = sorted(had for had, of in targets if of == name)
+        if others and entry not in others:
+            changed.append(f"{', '.join(others)}, now {entry}")
     return changed
 
 
@@ -6894,7 +7104,7 @@ def changed_project_code(prior, current) -> list[str] | None:
     """The keys whose hashes differ between two ``project_fingerprints``
     records, compared on the keys both have (a key one run has and the other
     lacks is not an edit: a module imported lazily in one process only), and
-    what of ``current`` moved to a file of another name (`_moved_code`). File
+    the places that differ (`_moved_code`). File
     digests read alike on every supported Python (syntax trees, not
     bytecode), so records from two versions compare too; one that mushin
     0.22.1 or earlier took on Python 3.12.0 to 3.12.4, of a file holding an
@@ -6914,9 +7124,8 @@ def changed_project_code(prior, current) -> list[str] | None:
     a, b = prior.get("code"), current.get("code")
     if not isinstance(a, dict) or not isinstance(b, dict):
         return None
-    roots = current.get("roots")
-    moved = _moved_code(a, b, roots if isinstance(roots, dict) else {})
-    return sorted({*(k for k in a.keys() & b.keys() if a[k] != b[k]), *moved})
+    edited = (k for k in a.keys() & b.keys() if a[k] != b[k])
+    return sorted({*edited, *_moved_code(prior, current)})
 
 
 def same_cell(record_combo: Any, combo: Any) -> bool:

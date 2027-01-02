@@ -246,18 +246,7 @@ call, other top-level calls, `print` calls or what only they read, so
 extending the grid and resuming reuses the completed cells. A project module
 that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
-does (`import my_models`, which registers the models). A
-renamed file is still compared: unchanged, and using the same project files, its
-cells are reused; edited, they run again. So is a task that moved to another
-file. But a script and a module are not one thing: an import runs the whole
-file, in each worker process too, where a script's own lines run in the driver
-alone. Once a program imports what was a script, the cells are reused only if
-the file holds the code that counted for them and nothing more, and runs no
-other project file that holds code (one it imports, or its package's
-`__init__.py`); otherwise they run again once. Once an imported file is run as
-a script, they are reused if it runs no such file. A task that came from a
-notebook runs again once. (`cache_dir=` keys on the files' names too, so there a
-renamed file's cells are computed again.) The task
+does (`import my_models`, which registers the models). The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
 its cells run again (a value mushin cannot compare faithfully, such as an
@@ -286,18 +275,44 @@ definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
 
+Code that has **moved** counts as edited. Once the script or module that
+defines the task has another name, the task is in another file, or that file is
+started another way (a program imports what was a script, or `python study.py`
+becomes `python -m package.study`), every cell runs again once, whatever the
+files hold, and is compared under the new name from then on. What runs with the
+task can differ there: an import runs the whole file, in each worker process
+too, where a script's own lines run in the driver alone, and `-m` runs the
+package's `__init__.py` first (so a package that gains or loses an
+`__init__.py` with code in it counts too). The same goes for a `pre_task`, also
+one dropped or replaced by a function of another name, for a function that a
+`functools.partial` task binds, and for a class of the script that the config
+names as `_target_`. A checkpoint that an interrupted cell left is not resumed
+from either, and `cache_dir=` computes the cells again. To keep a sweep's
+cells, rename or move its code once the sweep is done. Only the names count,
+not the folders they are in: a copy of the project on another machine, or under
+another path, reuses the cells while its code is the same. (From a project that
+is installed, only the names are recorded: its cells run again once from a
+checkout.)
+
+mushin 0.23.4 and earlier recorded which files the cells used, not which of
+them the task was in, so a resume of their cells misses some moves, such as a
+task that went to a file its cells already used, a `pre_task` dropped or
+replaced by another function of its file, or a package that gained an
+`__init__.py`. Resume such a sweep once before moving its code: that records
+where the code is. What those versions left in a `cache_dir` stays as it is:
+after such a move, use a new one.
+
 Some code runs for a task without the comparison following it, so an edit to it
 goes unnoticed in a script and in a module alike: a file that only the program
 uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
 factory was given calls in its own file, a submodule that
 `from package import *` takes from the package's `__all__`, and a module that a
-`try: import` found only after the cells ran. And some moves go unnoticed: a
-script that keeps its name and runs only one file more, or one less, than it did
-(`python study.py` that becomes `python -m package.study` runs the package's
-`__init__.py`), a task that moves to a file its cells already used, and an
-imported file that is later run where its main block, or its `__name__`, changes
-what the task reads. Use a fresh `working_dir` after editing such code, or after
-moving a project's files about.
+`try: import` found only after the cells ran, or finds no more (one that takes
+another's place is seen where the script defines the task). Where the task is
+in another file than the program, two more go unnoticed: an import that only
+the program makes (`import my_models`), once it is added, removed or replaced
+by another, and the package `__init__.py` that runs once the program is started
+with `-m`. Use a fresh `working_dir` after such an edit.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
