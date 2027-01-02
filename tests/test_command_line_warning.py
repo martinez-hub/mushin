@@ -107,6 +107,19 @@ CONFIG = {"mushin_o_config.py": PARSE + "OTHER = 1\n"}
             "FAST = '--fast' in sys.argv",
         ),
         (
+            "import sys\n\ntask = lambda a: dict(v=len(sys.argv))\n",
+            "task = lambda a: dict(v=len(sys.argv))",
+        ),
+        # A method that a library calls, as Lightning does a module's: no code of
+        # the project names it, so what it reads counts where its class is used.
+        (
+            PARSE
+            + "\n\nclass Net(argparse.Namespace):\n"
+            + "    def configure_optimizers(self):\n        return ARGS.lr\n"
+            + TASK.format("vars(Net())"),
+            READS,
+        ),
+        (
             "import sys as system\n\nREST = system.argv[1:]\n"
             + TASK.format("len(REST)"),
             "REST = system.argv[1:]",
@@ -330,6 +343,59 @@ def test_a_task_made_in_a_function(project, made, line):
         "\n\ndef make(given):\n" + made + "    return task\n\n\ntask = make(fit)\n"
     )
     assert read(project({"study.py": script})) == [f"study.py: {line}"] * bool(line)
+
+
+@pytest.mark.parametrize(
+    "task, line",
+    [
+        ("Clean().fit", None),
+        ("Clean()", None),
+        ("Clean.make", None),
+        ("Reads().fit", "return parser.parse_args().lr"),
+        ("Reads()", "return parser.parse_args().lr"),
+        # Through a base class, which is a top-level one.
+        ("Mine().fit", READS),
+    ],
+)
+def test_a_task_of_a_class_made_in_a_function(project, task, line):
+    script = PARSE + "\n\nclass Base:\n    def fit(self, a):\n        return ARGS.lr\n"
+    script += f"""
+
+def main():
+    args = parser.parse_args()
+
+    class Clean:
+        def fit(self, a):
+            return a
+
+        __call__ = fit
+
+        @classmethod
+        def make(cls, a):
+            return a
+
+    class Reads:
+        @property
+        def lr(self):
+            return parser.parse_args().lr
+
+        def fit(self, a):
+            return self.lr
+
+        __call__ = fit
+
+    class Mine(Base):
+        pass
+
+    print(args)
+    return {task}
+
+
+task = main()
+"""
+    # Imported: a class says only its module's name, and `__main__` is pytest's.
+    made = project({"mushin_o_tasks.py": script}, module="mushin_o_tasks")
+    assert read(made) == [f"mushin_o_tasks.py: {line}"] * bool(line)
 
 
 @pytest.mark.parametrize(

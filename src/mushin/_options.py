@@ -105,15 +105,18 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
             if not main and not (kind == "file" and file.endswith(".py")):
                 continue  # a notebook's, or installed
             inside = found.__qualname__.split(".")
-            code = getattr(found, "__code__", None) if "<locals>" in inside else None
-            if code is not None:
-                # The function around it runs in the driver, not in a cell, and
-                # the values closed over are part of the task's fingerprint. So
-                # only its own body counts, and the functions it closes over.
-                names = _globals_read(code)
-                closed = [f for f in _closed_over(found) if id(f) not in seen]
-                seen.update(map(id, closed))
-                pending += closed
+            # No top-level name has one that another function makes, or a lambda.
+            # The function around it runs in the driver, not in a cell, and the
+            # values closed over are part of the task's fingerprint: so only its
+            # own body counts, and the functions that it holds.
+            unnamed = "<locals>" in inside or inside[0] == "<lambda>"
+            if unnamed:
+                held = [value for value in _held(found) if id(value) not in seen]
+                seen.update(map(id, held))
+                pending += held
+                if not isinstance(found, types.FunctionType):
+                    continue  # a class: its methods are among those
+                names = _globals_read(found.__code__)
             called.add(inside[-1])
             path = Path(file).resolve()
             if path not in files:
@@ -123,8 +126,9 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
                 # `runpy.run_path` and a loader of a path name the file otherwise
                 files[path].guards = main and namespace["__name__"] == "__main__"
             files[path].names |= names
-            if code is not None:
-                files[path].nested.add((code.co_name, code.co_firstlineno))
+            if unnamed:
+                code = found.__code__
+                files[path].unnamed.add((code.co_name, code.co_firstlineno))
 
     files = _with_reads(files)
     while True:
@@ -170,13 +174,23 @@ def _with_reads(files: dict[Path, _File]) -> dict[Path, _File]:
     return {path: file for path, file in found.items() if path in leading}
 
 
-def _closed_over(function: types.FunctionType) -> Iterator[types.FunctionType]:
-    """The functions among the values that a function closes over."""
-    for cell in function.__closure__ or ():
-        try:
-            value = cell.cell_contents
-        except ValueError:  # an empty cell: a name that is not bound yet
-            continue
+def _held(found) -> Iterator[types.FunctionType | type]:
+    """The functions that a function closes over; a class's methods and bases."""
+    if isinstance(found, types.FunctionType):
+        for cell in found.__closure__ or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:  # an empty cell: a name that is not bound yet
+                continue
+            if type(value) is types.FunctionType:
+                yield value
+        return
+    yield from found.__bases__
+    for value in vars(found).values():
+        if isinstance(value, (staticmethod, classmethod)):
+            value = value.__func__
+        elif isinstance(value, property):
+            value = value.fget
         if type(value) is types.FunctionType:
             yield value
 
@@ -199,9 +213,9 @@ class _File:
         name = module if isinstance(module, str) else ""
         self.package = name if is_package else name.rpartition(".")[0]
         self.names: set[str] = set()
-        # The functions made in another that the task is or closes over, by name
-        # and first line: each counts by its body, as no top-level name has it.
-        self.nested: set[tuple[str, int]] = set()
+        # The functions without a top-level name that the task is or closes over,
+        # by their name and first line: each counts by its body.
+        self.unnamed: set[tuple[str, int]] = set()
         try:
             self._source = path.read_bytes()
         except OSError:  # it is gone since it was imported
@@ -246,11 +260,13 @@ class _File:
     def nodes(self, called: set[str]) -> Iterator[ast.AST]:
         """Every node of what counts for the names used, but for the methods no
         attribute in ``called`` names, and of the statements that change what it
-        reads (`_changes`), whose own names are used then."""
+        reads (`_changes`), whose own names are used then. The globals that such a
+        method reads do count: a library calls some methods by itself (Lightning a
+        module's ``configure_optimizers``), and no code here names those."""
         names = frozenset(self.names)
         if self._counts is None or self._counts[0] != names:
             tree = _counted(self._source, self.path, names, main=self.main)
-            tree.body += self._nested_bodies()
+            tree.body += self._unnamed_bodies()
             changes = _changes(self._whole, _loaded(ast.walk(tree)), self._own)
             tree.body += changes
             self._counts = names, tree
@@ -265,13 +281,13 @@ class _File:
                     continue
                 stack.append(child)
 
-    def _nested_bodies(self) -> Iterator[ast.stmt]:
-        for node in ast.walk(self._whole) if self.nested else ():
+    def _unnamed_bodies(self) -> Iterator[ast.stmt]:
+        for node in ast.walk(self._whole) if self.unnamed else ():
             if isinstance(node, (*_FUNCTION, ast.Lambda)):
                 # Where its code starts: at its first decorator, if it has any.
                 lines = [d.lineno for d in getattr(node, "decorator_list", ())]
                 name = getattr(node, "name", "<lambda>")
-                if (name, min([node.lineno, *lines])) in self.nested:
+                if (name, min([node.lineno, *lines])) in self.unnamed:
                     body = node.body
                     yield from body if isinstance(body, list) else [ast.Expr(body)]
 
