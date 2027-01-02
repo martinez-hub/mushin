@@ -115,6 +115,8 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
                 package = namespace.get("__package__")
                 module = package if main else namespace["__name__"]
                 files[path] = _File(path, module, main)
+                # `runpy.run_path` and a loader of a path name the file otherwise
+                files[path].guards = main and namespace["__name__"] == "__main__"
             files[path].names |= names
 
     files = _with_reads(files)
@@ -174,6 +176,7 @@ class _File:
     def __init__(self, path: Path, module: str | None, main: bool):
         """``module`` is its name, or its package where it is the script."""
         self.path, self.main = path, main
+        self.guards = main  # whether `if __name__ == "__main__":` runs in it
         is_package = main or path.name == "__init__.py"
         name = module if isinstance(module, str) else ""
         self.package = name if is_package else name.rpartition(".")[0]
@@ -188,7 +191,7 @@ class _File:
     def _whole(self) -> ast.Module:
         """What of it runs: a module's main block does not."""
         try:
-            return _strip_tree(ast.parse(self._source), main_guards=not self.main)
+            return _strip_tree(ast.parse(self._source), main_guards=not self.guards)
         except (SyntaxError, ValueError, RecursionError):  # edited since
             return ast.Module(body=[], type_ignores=[])
 

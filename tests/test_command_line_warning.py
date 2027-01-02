@@ -346,6 +346,22 @@ def test_the_main_block_of_an_imported_file_does_not_run(project):
     assert read(project({"study.py": study})) == [f"study.py: {READS}"]
 
 
+@pytest.mark.parametrize(
+    "load, runs",
+    [
+        (runpy.run_path, False),
+        (functools.partial(runpy.run_path, run_name="__main__"), True),
+        (_from_path, False),
+    ],
+)
+def test_the_main_block_counts_only_where_it_runs(project, tmp_path, load, runs):
+    main = "\nif __name__ == '__main__':\n    ARGS = parser.parse_args()\n"
+    file = tmp_path / "mushin_o_study.py"
+    file.write_text("ARGS = None\n" + PARSER + TASK.format("ARGS") + main)
+    found = [f"{file.name}: {READS}"] if runs else []
+    assert read(load(str(file))["task"]) == found
+
+
 def test_as_many_files_are_read_as_a_record_holds(project, monkeypatch):
     chain = {
         f"mushin_o_m{i}.py": f"from mushin_o_m{i + 1} import V\n" for i in range(3)
