@@ -208,9 +208,10 @@ second login node. A local pass covers none of these markers; do not claim it do
   subpackage (`tests/test_agents_md.py`). Update it in the same PR as the
   change it describes.
 - **The agent guide is tested.** `src/mushin/agent_guide.md` is ASCII, its
-  python blocks run in order as one script, and its `run()` keywords and
-  links resolve (`tests/test_agent_guide.py`). When you change behavior the
-  guide describes, change the guide.
+  python blocks run in order as one script, its `run()` keywords and links
+  resolve, and it fits in what an agent sees of one command's output
+  (`tests/test_agent_guide.py`). When you change behavior the guide describes,
+  change the guide; detail goes in the docs page that covers it.
 - **Notebooks declare their own installs.** Each notebook's
   `%pip install ...` line must cover its imports
   (`scripts/check_notebook_prereqs.py` runs it in a venv holding exactly

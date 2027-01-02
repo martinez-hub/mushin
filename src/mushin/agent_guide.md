@@ -118,7 +118,9 @@ What it does:
   its values) or averaged over (`ds.mean("lr")`); a dataset with another
   dim, even one of size 1, raises a `ValueError` that names it. It runs a
   paired test (Wilcoxon by default) for each pair of methods across seeds,
-  and corrects the p-values for the number of pairs (Holm). Its table has
+  and corrects the p-values for the number of pairs (Holm), in that call only:
+  if you loop over `lr` and report every table, correct the raw p-values of all
+  of them together, or say that you did not. Its table has
   `mean_diff` and `effect_size`, the raw and corrected p-values, and
   `significant`. `mean_diff` is `method_a - method_b`, so a negative value
   means `method_b` scored higher. A NaN score the sweep did not record as a
@@ -185,83 +187,48 @@ rules:
 - **Explore with `sample=N`.** It runs N cells of the grid and records the
   rest as skipped; a later run with `resume=True` and no `sample` fills them
   in.
-- **Resume.** `resume=True` with the same `working_dir` reruns the cells that
-  are incomplete or whose config, task function or project code changed:
-  every project file the task's module (and `pre_task`'s) imports, directly
-  or through other project files, and the modules of the classes the config
-  names as `_target_`, each with its packages' `__init__.py`. An edit anywhere
-  in such a file re-runs the cells; a comment, a docstring or formatting
-  does not (any edit to the task function's own source does, a comment
-  included, and so does a change to the arguments a `functools.partial`
-  task binds, or to the values a task closes over or the defaults its
-  source does not write as literals, as one a factory makes does
-  (`def task(x, factor=scale)`), a function among them by its own code,
-  defaults and closure, or to the attributes of an object that is the task or
-  whose method is (`Trainer(lr=0.1).fit`); the same goes for a `pre_task`). In
-  the driver
-  script, only what the task's definition can
-  reach by name counts, and a project module the script imports and never
-  names (it registers the models, say), not the `run(...)` call, top-level
-  calls, `print` calls or what only they read, so extending the grid is not
-  an edit. Renaming the script or module that defines the task is one, and so
-  is moving the task to another file, or starting that file another way (an
-  import of what was a script, `python -m pkg.study` for `python study.py`):
-  the cells run again once. Do that between sweeps, not during one. A sweep or
-  a `cache_dir` of mushin 0.23.4 or earlier does not show every such move:
-  resume the sweep once before moving its code, and start a new cache after. In
-  a notebook, the
-  functions and classes its cells define that
-  the task reaches by name, or that an annotation of that code names (a
-  string one too; not through a type alias such as `Opt = Optional[Helper]`),
-  count, by their definitions, as the kernel holds
-  them when the run starts; no value the notebook holds does (a number, a
-  model name, a dict config), so pass values as swept parameters.
-  On Python 3.13 and earlier,
-  after editing a class an annotation that is not a string names, re-run the
-  cell that annotates with it too. For such a task, every
-  project module a cell imports counts too, so with `cache_dir=`, importing
-  another one in a cell can make the cells compute again. Re-running a
-  class's cell when mushin cannot tell its version apart from another kept
-  one (a class a function makes, or on 3.11/3.12 a cell stating it twice)
-  can make a resume re-run the cells too. A class that a cell run after
-  `import mushin` makes without stating it (in a `%%time` cell, by `exec`,
-  `%run` or a `global` factory, or a copy such as
-  `dataclass(slots=True)(C)`) is not read, but re-runs the cells whenever
-  that cell runs again and after a restart. A resume on another Python
-  version can also re-run the cells of a class stated more than once in its
-  cell. A module loaded other than by a cell's `import` statement
-  (`importlib.import_module`, a plugin loader, an import in a `%%time` cell)
-  may not be compared, nor may a module named only in a string annotation
-  (`"pkg.sub.Model"`), nor may a class no `class` statement makes
-  (`type(...)`, `make_dataclass`), or a class of which one cell holds more
-  than one version (two `class` statements run, or a statement and a class
-  bound from elsewhere), nor what an IPython input transformer changes in a
-  cell, nor a cell holding a form feed, a vertical tab or another character
-  that ends a line for `str.splitlines` (not a newline or a carriage return)
-  that the shell's history does not hold and mushin did not see run (such
-  as one `%run` runs from a notebook or an `.ipy` file, a silent one, or one
-  run inside another cell before `import mushin`; a cell holding one can
-  also re-run the cells), and a class a background thread
-  or a callback makes while a cell runs may be taken for that cell's: after
-  editing one, use a new `working_dir`. `run()` can import an
-  `importlib.util.LazyLoader` module that has not run yet, even one the task
-  does not use: import such modules before `run()`. Resume does not see an installed
-  package, data files, code reached only through some other string, or a new
-  value of a command-line option or environment variable the task reads through
-  a global (`ARGS = parser.parse_args()`): pass such a value to `run()` as an
-  argument of the task (`lr=args.lr`), which is compared. A run that resumes or
-  uses `cache_dir=` warns where it can tell from the source that the task reads
-  an option; no warning does not mean that it reads none, and it can name one
-  that only an unused method of the task's classes reads. After any other such
-  change, use a new `working_dir`. A task whose source no file holds (piped
-  to `python`, `python -c`, made by `exec`) has no code fingerprint: a
-  resume does not see edits to it and `cache_dir=` is not used (a run with
-  either says so), so define the task in a file. `cache_dir=` keys on the same fingerprints. Hydra still
-  lists every cell when a resume launches; the completed ones return their
-  saved metrics without running, wherever the new grid puts them. A resume
-  whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
-  it cannot check: each runs again, and fails, with a warning; a later resume
-  under the config that computed a cell's earlier result still reuses it.
+- **Resume.** `resume=True` with the same `working_dir` reruns only the cells
+  that are incomplete or whose config or code changed, with a warning naming
+  the change. The code is the task function's own source (any edit, a comment
+  included) and what a `functools.partial` binds to it, what it closes over,
+  the defaults its source does not write as literals, or the attributes of the
+  object it is a method of (`Trainer(lr=0.1).fit`); every project file that
+  its module imports, directly or through other project files, or that holds a
+  class the config names as `_target_` (any edit but to a comment, a docstring
+  or formatting, even to a function the task never calls); and a `pre_task`, in
+  the same way. In the driver script, only what the task's definition reaches
+  by name counts, and a project module the script imports and never names (it
+  registers the models, say), so extending the grid is not an edit.
+  `cache_dir=` compares the same things. Hydra still lists every cell when a
+  resume launches; the completed ones return their saved metrics without
+  running, wherever the new grid puts them. A resume whose config cannot be
+  resolved (an unset `${oc.env:...}`) reuses no cell: each runs again, and
+  fails; a later resume under the config that computed a cell's earlier result
+  still reuses it.
+- **Move code between sweeps, not during one.** Renaming the script or module
+  that defines the task, moving the task to another file, or starting that
+  file another way (an import of what was a script, `python -m pkg.study` for
+  `python study.py`) runs every cell again, once. A sweep or a `cache_dir` of
+  mushin 0.23.4 or earlier does not show every such move: resume the sweep once
+  before moving its code, and start a new cache after.
+- **Know what a resume does not see.** After a change to one of these, use a
+  new `working_dir`: a data file, an installed package, an environment
+  variable, a module or function reached only through a string
+  (`importlib.import_module(name)`), or a command-line option the task reads
+  through a global (`ARGS = parser.parse_args()`). Pass such a value to
+  `run()` as an argument of the task instead (`lr=args.lr`): it is then
+  compared. A run that resumes or uses `cache_dir=` warns where it can tell
+  from the source that the task reads an option; no warning does not mean that
+  it reads none. After editing a module, restart Python: the old code still
+  runs in a process that imported it.
+- **Prefer a script to a notebook** for a sweep you will resume. In a notebook
+  the functions and classes that the task reaches by name count, as the kernel
+  holds them, but no value does (a number, a model name, a dict config): pass
+  those as swept parameters. Some definitions are not compared (made by `exec`,
+  `%run` or in a `%%time` cell, or reached through a registry or a type alias),
+  so after editing one, use a new `working_dir`. A task whose source no file
+  holds (`python -c`, a script piped to `python`) is not compared at all:
+  define it in a file. The resilience guide (Going further) has the full rules.
 - **One run at a time per `working_dir`.** While a `run()` or
   `mushin.collect` runs there, a `run()` started there from any process
   raises a `ValueError` naming the one running (its process and host): two
@@ -297,8 +264,8 @@ rules:
   validation, the runs share most of their data and the p-values come out too
   small. Prefer a fixed held-out test set, with the seed varying only the
   model's own randomness (initialization, data order, subsampling). Otherwise
-  say so in the report: `compare_methods` has no correction for overlapping
-  splits.
+  (the scientist's function re-splits, say, and is not yours to change) say so
+  in the report: `compare_methods` has no correction for overlapping splits.
 - **Choose on some seeds, test on others.** Pick settings (a learning rate, a
   regularization strength) on exploration seeds, then run the comparison on
   fresh seeds: choosing and testing on the same seeds overstates the winner.
@@ -367,22 +334,15 @@ running, 10 not started; not finished`, and returns it as `.progress`. Go by
 that line, not by counting rows: only the cells this run has reached have
 rows (in a reused `working_dir`, an earlier run's cells are not listed until
 this run reaches each one), and the line counts the cells not started too.
-A row of another run (a record a late job of an earlier run wrote in a dir
-of this run, or a queued cell of an earlier run's launch) comes with a `run`
-column, which names each row's run by the first 8 characters of its id; the
-line counts such rows as from earlier runs, and `best`, `diff`, the export
-and a reload leave a late record out. A cell whose record is missing (its
-job died before recording anything, or a late record took its dir) is still
-a `failed` row when the run's manifest says it failed; so is a cell that
-failed because another cell of the run held its directory (a subdir that
-gives two cells one directory, which `run()` could not check before the
-launch).
-A last line, when there is one, counts the completed results a resume set
-aside under `.mushin/` that no cell directory records: a later resume
-reuses them, so a cell listed `failed` may still have its result there. A
-cell whose `mushin_metrics.json` is not the file its record wrote (a write
-cut short) is listed `failed`, with a warning; a resume does not reuse that
-file. One beside a record that says its task returned None is ignored.
+A row of another run (a late job of an earlier run wrote it, or it is queued
+from one) comes with a `run` column, which names each row's run by the first 8
+characters of its id; `best`, `diff`, the export and a reload leave a late
+record out. A cell is also listed `failed` when its job died before recording
+anything, or when its `mushin_metrics.json` is not the file its record wrote (a
+write cut short); a resume does not reuse that file. A last line, when there is
+one, counts the completed results a resume set aside under `.mushin/` that no
+cell directory records: a later resume reuses them, so a cell listed `failed`
+may still have its result there.
 
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells
@@ -436,7 +396,8 @@ runs/compare-v1/
                                directory records them (safe to delete while no run is
                                under way: a later resume then computes those cells again)
   0/, 1/, ...                  one directory per cell, holding:
-    mushin_cell_status.json    completed, failed, skipped or running
+    mushin_cell_status.json    completed, failed, skipped or running, and the
+                               cell's swept values (`combo`)
     mushin_metrics.json        the dict the task returned (none if it returned None)
     mushin_error.txt           "mushin run: <id>", then the traceback or job log path
                                (failed cells, on_error="nan")
