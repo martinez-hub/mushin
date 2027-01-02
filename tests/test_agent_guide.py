@@ -60,6 +60,22 @@ def test_python_m_mushin_guide(capsys):
     assert "guide" in capsys.readouterr().out
 
 
+def test_the_printed_guide_fits_in_one_command_output():
+    """Claude Code gives its agent a command's output whole up to 30,000
+    characters by default, and only a preview of the first 2,000 past that
+    (https://code.claude.com/docs/en/tools-reference#output-limits). The rest of
+    the limit is for what shares the output: a warning, or the carriage returns
+    of a Windows pipe.
+
+    Regression: the guide of 0.24.0 printed 30,552 characters, so an agent told
+    to run `python -m mushin guide` saw the install table and none of the rules.
+    If this fails, move detail to the page of the docs that covers it."""
+    from mushin.__main__ import guide_text
+
+    printed = guide_text()
+    assert len(printed) + printed.count("\n") <= 28_500, len(printed)
+
+
 def test_the_guide_prints_on_a_cp1252_pipe():
     """A Windows pipe writes in the ANSI code page; the guide must survive it."""
     env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
