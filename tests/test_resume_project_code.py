@@ -779,10 +779,11 @@ def test_cache_dir_misses_after_a_helper_edit_and_hits_when_it_is_undone(project
     assert run("s3") == 20.0 and calls.read_text() == "xxxx"  # the s1 entry: no compute
 
 
-def test_cache_key_keeps_main_two_part_form_without_project_code():
-    """A cell that reaches no project code keeps main's key, so its entries from
-    before this change are still found; one that does gets another; one whose
-    project code could not be fingerprinted does not use the cache."""
+def test_an_older_mushins_cache_key_has_two_parts_without_project_code():
+    """The key that a cell's entries of mushin 0.23.4 and earlier are found by
+    (``placed=False``) has no part for the project code of a cell that reaches
+    none; one that does gets another. An entry is written under neither. A cell
+    whose project code could not be fingerprinted does not use the cache."""
     from mushin.workflows import _TaskRunner
 
     runner = _TaskRunner(
@@ -798,19 +799,23 @@ def test_cache_key_keeps_main_two_part_form_without_project_code():
         code_roots=(len,),  # a run always walks from its task
     )
     two_part = hashlib.sha256(b"h:c0de").hexdigest()[:32]
-    assert runner._cache_key("h", {"python": PY, "code": {}}) == two_part
-    assert runner._cache_key("h", {"python": PY, "code": {"m:f": "1"}}) != two_part
-    assert runner._cache_key("h", None) is None
-    # The key does not depend on the Python version the record names.
-    code = {"m (file)": "1"}
-    assert runner._cache_key(
-        "h", {"python": "3.11", "code": code}
-    ) == runner._cache_key("h", {"python": "3.13", "code": code})
+    none, some = ({"python": PY, "code": code} for code in ({}, {"m:f": "1"}))
+    assert runner._cache_key("h", none, placed=False) == two_part
+    keys = [runner._cache_key("h", r, placed=p) for r in (none, some) for p in (0, 1)]
+    assert len({*keys}) == 4
+    for placed in (False, True):
+        assert runner._cache_key("h", None, placed=placed) is None
+        # The key does not depend on the Python version the record names.
+        code = {"m (file)": "1"}
+        assert runner._cache_key(
+            "h", {"python": "3.11", "code": code}, placed=placed
+        ) == runner._cache_key("h", {"python": "3.13", "code": code}, placed=placed)
 
 
 def test_a_runner_with_no_code_roots_keys_the_cache_as_before(tmp_path):
-    """A runner pickled by an earlier mushin walks nothing (no roots): it
-    keeps the two-part cache key that version used, rather than no cache."""
+    """A runner pickled by an earlier mushin walks nothing (no roots): it finds
+    entries by the two-part cache key that version used, rather than using no
+    cache. What it writes has a key that says that no places are known."""
     import hashlib
 
     from hydra_zen import zen
@@ -828,11 +833,12 @@ def test_a_runner_with_no_code_roots_keys_the_cache_as_before(tmp_path):
         cache_dir=str(tmp_path),
         code_hash="c0de",
     )
-    assert (
-        runner._cache_key("cfg", None) == (hashlib.sha256(b"cfg:c0de").hexdigest()[:32])
-    )
+    two_part = hashlib.sha256(b"cfg:c0de").hexdigest()[:32]
+    assert runner._cache_key("cfg", None, placed=False) == two_part
+    assert runner._cache_key("cfg", None) not in (None, two_part)
     runner.code_roots = (object(),)
-    assert runner._cache_key("cfg", None) is None  # a walk that failed
+    for placed in (False, True):
+        assert runner._cache_key("cfg", None, placed=placed) is None  # a failed walk
 
 
 def test_a_partial_task_is_never_cached():

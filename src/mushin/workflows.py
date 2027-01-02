@@ -5242,8 +5242,8 @@ class _TaskRunner:
                 # The project code could not be fingerprinted: no key would
                 # tell this code era from another, so the cache is not used.
                 return None
-            # A runner pickled by an earlier mushin walks nothing: its key is
-            # the two-part one that version used.
+            # A runner pickled by an earlier mushin walks nothing: it reads by
+            # the two-part key that version used.
             deps = {}
         import hashlib
 
