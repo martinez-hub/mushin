@@ -265,7 +265,7 @@ class _File:
         module's ``configure_optimizers``), and no code here names those."""
         names = frozenset(self.names)
         if self._counts is None or self._counts[0] != names:
-            tree = _counted(self._source, self.path, names, main=self.main)
+            tree = _counted(self._source, self.path, names, main=self.guards)
             tree.body += self._unnamed_bodies()
             changes = _changes(self._whole, _loaded(ast.walk(tree)), self._own)
             tree.body += changes
@@ -338,53 +338,76 @@ def _changes(tree: ast.Module, read: set[str], own) -> list[ast.stmt]:
     """The statements that change a global in ``read``, other than by binding it
     at the top level, which `_counted` has: ``global ARGS`` and ``ARGS = ...`` in
     a function, ``CFG["lr"] = ...``, ``CFG.lr = ...``, ``CFG.update(...)`` and
-    ``setattr(CFG, ...)`` anywhere; with those that bind the locals they use."""
-    found: list[ast.stmt] = []
-    for scope in ast.walk(tree):
-        if not isinstance(scope, (ast.Module, *_FUNCTION)):
-            continue
-        parts = list(_parts(scope))
-        shared = {n for p in parts if isinstance(p, ast.Global) for n in p.names}
-        bound = [(p, _stored(p)) for p in parts]
-        local: set[str] = set()
-        if not isinstance(scope, ast.Module):
-            local = {a.arg for a in ast.walk(scope.args) if isinstance(a, ast.arg)}
-            local = local.union(*(names for _, names in bound)) - shared
-        chosen = {
-            id(p)
-            for p, names in bound
-            if {n for n in names & shared | _changed(p) - local if own(n)} & read
-        }
-        while True:
-            used = _loaded(n for p in parts if id(p) in chosen for n in ast.walk(p))
-            more = {id(p) for p, names in bound if names & used & local} - chosen
-            if not more:
-                break
-            chosen |= more
-        found += [p for p in parts if id(p) in chosen]
-    return found
+    ``setattr(CFG, ...)`` anywhere; with those that bind the locals they use, the
+    conditions they run under, and the calls that give a function what it puts
+    there (``setup(args)``)."""
+    scopes = [
+        (scope, list(_parts(scope)))
+        for scope in ast.walk(tree)
+        if isinstance(scope, (ast.Module, *_FUNCTION))
+    ]
+    setters: set[str] = set()
+    while True:
+        before = len(setters)
+        found: list[ast.stmt] = []
+        for scope, around in scopes:
+            parts = [p for p, _ in around]
+            shared = {n for p in parts if isinstance(p, ast.Global) for n in p.names}
+            bound = [(p, _stored(p)) for p in parts]
+            given: set[str] = set()
+            local: set[str] = set()
+            if not isinstance(scope, ast.Module):
+                given = {a.arg for a in ast.walk(scope.args) if isinstance(a, ast.arg)}
+                local = given.union(*(names for _, names in bound)) - shared
+            chosen = {
+                id(p)
+                for p, names in bound
+                if {n for n in names & shared | _changed(p) - local if own(n)} & read
+                or _called(p) & setters
+            }
+            while True:
+                chosen |= {id(c) for p, on in around if id(p) in chosen for c in on}
+                used = _loaded(n for p in parts if id(p) in chosen for n in ast.walk(p))
+                more = {id(p) for p, names in bound if names & used & local} - chosen
+                if not more:
+                    break
+                chosen |= more
+            found += [p for p in parts if id(p) in chosen]
+            if used & given:
+                setters.add(scope.name)
+        if len(setters) == before:
+            return found
 
 
-def _parts(scope) -> Iterator[ast.stmt]:
-    """The statements that run in a scope, not those of the functions and classes
-    in it; a block's header (``for k in d``) as one, apart from its statements."""
-    pending = list(scope.body)
+def _called(part: ast.stmt) -> set[str]:
+    """The names of the functions that a statement calls."""
+    calls = (n.func for n in ast.walk(part) if isinstance(n, ast.Call))
+    return {func.id for func in calls if isinstance(func, ast.Name)}
+
+
+def _parts(scope) -> Iterator[tuple[ast.stmt, tuple[ast.stmt, ...]]]:
+    """``(statement, the conditions it runs under)`` for those that run in a scope,
+    not in the functions and classes in it; a block's header (``for k in d``) is one,
+    apart from its statements, and their condition unless it is a ``with``."""
+    pending: list = [(node, ()) for node in scope.body]
     while pending:
-        node = pending.pop()
+        node, under = pending.pop()
         if isinstance(node, _SCOPE):
             continue
         if isinstance(node, ast.stmt) and not hasattr(node, "body"):
-            yield node  # a `match` whole
+            yield node, under  # a `match` whole
             continue
         header: list[ast.expr] = []
+        line = ast.Expr(ast.Tuple(header, ast.Load()))
+        runs = isinstance(node, (ast.With, ast.AsyncWith))
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.expr):
                 header.append(child)
             elif isinstance(child, ast.withitem):
                 header += filter(None, (child.context_expr, child.optional_vars))
             elif isinstance(child, (ast.stmt, ast.excepthandler)):
-                pending.append(child)
-        yield ast.Expr(ast.Tuple(header, ast.Load()))
+                pending.append((child, under if runs else (*under, line)))
+        yield line, under
 
 
 def _stored(part: ast.stmt) -> set[str]:
@@ -395,8 +418,12 @@ def _stored(part: ast.stmt) -> set[str]:
     }
 
 
+_MUTATORS = {"add", "append", "extend", "insert", "setdefault", "update"}
+
+
 def _changed(part: ast.stmt) -> set[str]:
-    """The names whose object a statement sets an item or an attribute of."""
+    """The names whose object a statement changes: an item or an attribute of it,
+    or through a method of a list, a dict or a set."""
     nodes: list[ast.AST] = []
     for n in ast.walk(part):
         if isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(
@@ -404,7 +431,7 @@ def _changed(part: ast.stmt) -> set[str]:
         ):
             nodes.append(n.value)
         elif isinstance(n, ast.Call):
-            if isinstance(n.func, ast.Attribute) and n.func.attr == "update":
+            if isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATORS:
                 nodes.append(n.func.value)
             elif isinstance(n.func, ast.Name) and n.func.id == "setattr":
                 nodes += n.args[:1]

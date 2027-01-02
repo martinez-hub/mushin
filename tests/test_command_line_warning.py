@@ -172,6 +172,30 @@ IN_MAIN = "\n\ndef main():\n    args = parser.parse_args()\n"
         + CFG
         + "\n\nfor k, v in vars(parser.parse_args()).items():\n    CFG[k] = v\n",
         PARSER + CFG + IN_MAIN + "    CFG['lr'] = args.lr\n",
+        PARSER + CFG + IN_MAIN + "    CFG.setdefault('lr', args.lr)\n",
+        "RATES = []\n"
+        + PARSER
+        + TASK.format("RATES[0]")
+        + IN_MAIN
+        + "    RATES.append(args.lr)\n",
+        # A function that is given it.
+        PARSER
+        + CFG
+        + "\n\ndef put(values):\n    CFG.update(values)\n"
+        + "\n\ndef setup(args, seed=0):\n    put(vars(args))\n"
+        + IN_MAIN
+        + "    setup(args)\n",
+        # An option that decides whether a statement runs.
+        PARSER + CFG + "\n\nif parser.parse_args().lr:\n    CFG['lr'] = 1\n",
+        PARSER
+        + CFG
+        + IN_MAIN
+        + "    for _ in range(3):\n        if args.lr:\n            pass\n"
+        + "        else:\n            CFG['lr'] = 1\n",
+        PARSER
+        + CFG
+        + IN_MAIN
+        + "    lr = 1\n    if args.lr:\n        lr = 2\n    CFG['lr'] = lr\n",
         PARSER
         + "\n\nclass C:\n    lr = 1\n"
         + TASK.format("C.lr")
@@ -281,6 +305,18 @@ def test_each_function_that_a_cell_runs_is_followed(project):
         + "\n    def task(a):\n        return a.args\n"
         + "\n    print(args)\n    return task\n"
         + "\n\ntask = main()\n",
+        # A function that is given something else.
+        PARSER
+        + CFG
+        + "\n\ndef setup(lr):\n    CFG['lr'] = lr\n"
+        + IN_MAIN
+        + "    setup(1)\n    print(args)\n",
+        # A block that runs whatever the option is.
+        PARSER
+        + CFG
+        + IN_MAIN
+        + "    with open(args.file):\n        CFG['lr'] = 1\n"
+        + "    if args.lr:\n        print(1)\n    CFG['b'] = 1\n",
         # Changes to something that the task does not read.
         PARSER + CFG + IN_MAIN + "    CFG = {}\n    CFG['lr'] = args.lr\n",
         PARSER
@@ -461,7 +497,8 @@ def test_the_main_block_of_an_imported_file_does_not_run(project):
 def test_the_main_block_counts_only_where_it_runs(project, tmp_path, load, runs):
     main = "\nif __name__ == '__main__':\n    ARGS = parser.parse_args()\n"
     file = tmp_path / "mushin_o_study.py"
-    file.write_text("ARGS = None\n" + PARSER + TASK.format("ARGS") + main)
+    other = "import sys\n\n\ndef other():\n    return sys.argv\n\n\nARGS = None\n"
+    file.write_text(other + PARSER + TASK.format("ARGS") + main)
     found = [f"{file.name}: {READS}"] if runs else []
     assert read(load(str(file))["task"]) == found
 
