@@ -330,10 +330,15 @@ can tell the task reads, with the line that parses them: an `argparse` parse,
 in a module of the project, that the task's code names, directly or through the
 functions and globals it uses (`CFG["lr"] = args.lr` puts one in `CFG`). It
 reads the source for that, so no warning does not mean that there is none: it
-does not see one reached another way (`getattr`, a registry, an argument of a
-function that sets a global, a program that sets `config.lr` for a task in
-another file), another library's parser, one in a notebook, or an environment
-variable.
+does not see one in code reached without its name (`globals()["scaled"]`,
+`Base.__subclasses__()`), one that another module's function is given and puts in
+a global there, one that a program puts in `config.lr` for a task in another
+file, another library's parser, one in a notebook, or an environment variable.
+It can also name one that the run does not use: a global counts when any method
+of a class the task uses reads it, called or not, because a library calls some
+methods (Lightning calls `configure_optimizers`). If the option does not change
+the results, turn the warning off before `run()`:
+`warnings.filterwarnings("ignore", message="resume/cache_dir: the task reads the command line")`.
 
 The config's fingerprint tells apart values that read alike as text: an
 int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from

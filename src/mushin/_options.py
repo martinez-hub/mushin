@@ -89,10 +89,14 @@ def command_line_reads(roots) -> list[tuple[Path, int, str]]:
     result only the ``run()`` call reads, nor one in a function or a method that
     the task's code does not name, is one.
 
-    Not seen: what is reached without its name (a registry, ``getattr``), a
+    Not seen: what is reached without its name (``globals()["scaled"]``), a
     notebook's code, what a program puts in a global of a module that holds the
-    task (``config.LR = args.lr``), and a parser that `_METHODS` and `_FUNCTIONS`
-    do not have."""
+    task (``config.LR = args.lr``), what a function of another module is given and
+    puts in a global there (``config.setup(args)``), and a parser that `_METHODS`
+    and `_FUNCTIONS` do not have.
+
+    One that the run does not use may be there: a global counts when any method of
+    a class that the task's code names reads it (`_File.nodes` says why)."""
     _module_file.cache_clear()  # a later run may have other files
     files: dict[Path, _File] = {}
     called: set[str] = set()  # the attributes that the code reads, by name

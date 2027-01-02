@@ -110,6 +110,15 @@ CONFIG = {"mushin_o_config.py": PARSE + "OTHER = 1\n"}
             "import sys\n\ntask = lambda a: dict(v=len(sys.argv))\n",
             "task = lambda a: dict(v=len(sys.argv))",
         ),
+        # A function that the task takes from a registry.
+        (
+            PARSE
+            + "KNOWN = {}\n\n\ndef named(name):\n    def put(f):\n"
+            + "        KNOWN[name] = f\n        return f\n\n    return put\n"
+            + "\n\n@named('scaled')\ndef scaled(a):\n    return a * ARGS.lr\n"
+            + TASK.format("KNOWN['scaled'](a)"),
+            READS,
+        ),
         # A method that a library calls, as Lightning does a module's: no code of
         # the project names it, so what it reads counts where its class is used.
         (

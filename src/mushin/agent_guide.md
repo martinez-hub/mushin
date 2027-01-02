@@ -251,7 +251,8 @@ rules:
   a global (`ARGS = parser.parse_args()`): pass such a value to `run()` as an
   argument of the task (`lr=args.lr`), which is compared. A run that resumes or
   uses `cache_dir=` warns where it can tell from the source that the task reads
-  an option; no warning does not mean that it reads none. After any other such
+  an option; no warning does not mean that it reads none, and it can name one
+  that only an unused method of the task's classes reads. After any other such
   change, use a new `working_dir`. A task whose source no file holds (piped
   to `python`, `python -c`, made by `exec`) has no code fingerprint: a
   resume does not see edits to it and `cache_dir=` is not used (a run with
