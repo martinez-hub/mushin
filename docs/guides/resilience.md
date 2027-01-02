@@ -310,9 +310,9 @@ factory was given calls in its own file, a submodule that
 `try: import` found only after the cells ran, or finds no more (one that takes
 another's place is seen where the script defines the task). Where the task is
 in another file than the program, two more go unnoticed: an import that only
-the program makes (`import my_models`), once it is added or removed, and the
-package `__init__.py` that runs once the program is started with `-m`. Use a
-fresh `working_dir` after such an edit.
+the program makes (`import my_models`), once it is added, removed or replaced
+by another, and the package `__init__.py` that runs once the program is started
+with `-m`. Use a fresh `working_dir` after such an edit.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a
