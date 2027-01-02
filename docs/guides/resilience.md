@@ -284,7 +284,7 @@ task can differ there: an import runs the whole file, in each worker process
 too, where a script's own lines run in the driver alone, and `-m` runs the
 package's `__init__.py` first (so a package that gains or loses an
 `__init__.py` with code in it counts too). The same goes for a `pre_task`, also
-one dropped or replaced by another function of its file, for a function that a
+one dropped or replaced by a function of another name, for a function that a
 `functools.partial` task binds, and for a class of the script that the config
 names as `_target_`. A checkpoint that an interrupted cell left is not resumed
 from either, and `cache_dir=` computes the cells again. To keep a sweep's
@@ -307,11 +307,12 @@ goes unnoticed in a script and in a module alike: a file that only the program
 uses (`from seeds import seed_all`, then `seed_all()`), what a function that a
 factory was given calls in its own file, a submodule that
 `from package import *` takes from the package's `__all__`, and a module that a
-`try: import` found only after the cells ran. Where the task is in another file
-than the program, two more go unnoticed: an import that only the program makes
-(`import my_models`), once it is added or removed, and the package
-`__init__.py` that runs once the program is started with `-m`. Use a fresh
-`working_dir` after such an edit.
+`try: import` found only after the cells ran, or finds no more (one that takes
+another's place is seen where the script defines the task). Where the task is
+in another file than the program, two more go unnoticed: an import that only
+the program makes (`import my_models`), once it is added or removed, and the
+package `__init__.py` that runs once the program is started with `-m`. Use a
+fresh `working_dir` after such an edit.
 
 What is compared is code, not the values a script or module holds once it has
 run. A **command-line option or environment variable** the task reads through a

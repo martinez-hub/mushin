@@ -120,9 +120,13 @@ def stored(record, older=False):
 
 def changed(before, now):
     """What a resume with the record ``now`` says has changed since the record
-    ``before``: something, or nothing, of an older mushin's record too."""
+    ``before``: something, or nothing, of an older mushin's record too. Where it
+    says nothing, nor does the next resume of the record that this one kept."""
     found = changed_project_code(stored(before), now)
-    assert bool(changed_project_code(stored(before, older=True), now)) == bool(found)
+    older = stored(before, older=True)
+    assert bool(changed_project_code(older, now)) == bool(found)
+    for each in [] if found else [stored(before), older]:
+        assert changed_project_code(merge_project_records(each, now), now) == []
     return found
 
 
@@ -925,45 +929,76 @@ def test_an_installed_pre_task_that_is_replaced_is_an_edit(code, places_of_app):
     assert record_of(task, MultiRunMetricsWorkflow.pre_task) == none
 
 
-@pytest.mark.parametrize("how", ["script", "module"])
-def test_a_file_that_takes_another_s_place_is_an_edit(code, how):
-    """Which a `try: import` finds: the task's file reads the same."""
-    text = "try:\n    from mushin_t_fast import K\nexcept ImportError:\n"
-    text += (
-        "    from mushin_t_slow import K\n\n\ndef task(a):\n    return dict(v=a * K)\n"
-    )
-    code.write("mushin_t_tasks.py", text)
+#: What a `try: import` finds once `mushin_t_slow.py` (K = 1) is gone: a file with
+#: code, one without, and a package whose ``__init__.py`` has none.
+SWAPS = {
+    "a file": ("mushin_t_fast.py", "N = 1\n"),
+    "an empty file": ("mushin_t_fast.py", ""),
+    "a package": ("mushin_t_fast/__init__.py", ""),
+}
+
+
+@pytest.mark.parametrize("file, holds", SWAPS.values(), ids=SWAPS)
+@pytest.mark.parametrize("older", [False, True])
+def test_a_file_that_takes_another_s_place_under_a_script_is_an_edit(
+    code, file, holds, older
+):
+    """The script reads the same. A record that says no places is judged alike: it
+    took on this run's, and the resume after that said what this one had not."""
+    text = "try:\n    import mushin_t_fast\n\n    K = 5\nexcept ImportError:\n"
+    text += "    from mushin_t_slow import K\n\n\n"
+    code.write("mushin_t_study.py", text + "def task(a):\n    return dict(v=a * K)\n")
     code.write("mushin_t_slow.py", "K = 1\n")
-    prior = take(code, how, "mushin_t_tasks.py")
+    prior = code.script("mushin_t_study.py")
     (code.root / "mushin_t_slow.py").unlink()
-    code.write("mushin_t_fast.py", "K = 5\n")
-    now = take(code, how, "mushin_t_tasks.py")
-    assert changed_project_code(stored(prior), now) == [
-        "mushin_t_slow (file), now mushin_t_fast (file)"
-    ]
-    both = stored(prior)
+    code.write(file, holds)
+    now = code.script("mushin_t_study.py")
+    says = ["mushin_t_slow (file), now mushin_t_fast (file)"]
+    assert changed_project_code(stored(prior, older), now) == says
+    both = stored(prior, older)
     both["code"].update(now["code"])
     assert changed_project_code(both, now) == []
-    assert changed_project_code(stored(now), both) == []
+    assert changed_project_code(stored(now, older), prior | both) == []
 
 
-def test_files_that_differ_for_another_reason_are_no_edit(code, monkeypatch):
-    """What a kernel has imported is its user's doing, and what a cut record has
-    is its process's: a worker that misses one file has one more at the end."""
-    code.write("mushin_t_tasks.py", TASK.format(bias=0))
-    prior = code.module("mushin_t_tasks")
+def test_a_target_in_the_script_has_its_swapped_files_compared(code):
+    """Where the task is in a module, as mushin 0.23.4 did."""
+    prior = {
+        "python": "3.13",
+        "code": {
+            "mushin_t_tasks (file)": "0",
+            "mushin_t_slow (file)": "1",
+            "mushin_t_study:Net (script)": "2",
+        },
+    }
     now = copy.deepcopy(prior)
-    prior["code"]["mushin_t_plots (file)"] = "0"
-    now["code"]["mushin_t_tables (file)"] = "1"
-    assert changed_project_code(stored(prior), now) == [
-        "mushin_t_plots (file), now mushin_t_tables (file)"
-    ]
-    with monkeypatch.context() as patch:
-        patch.setattr("mushin._resume._FILES_MAX", 2)
-        assert changed_project_code(stored(prior), now) == []
-    for each in (prior, now):
-        each["code"]["helper (notebook)"] = "2"
-    assert changed_project_code(stored(prior), now) == []
+    now["code"]["mushin_t_fast (file)"] = now["code"].pop("mushin_t_slow (file)")
+    now["places"] = {
+        "task": [["mushin_t_tasks (file)", "task", None]],
+        "_target_": [["mushin_t_study:Net (script)", "Net", None]],
+    }
+    says = ["mushin_t_slow (file), now mushin_t_fast (file)"]
+    for each in (prior, prior | {"places": now["places"]}):
+        assert changed_project_code(each, now) == says
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_two_programs_of_one_task_module_reuse_each_other_s_cells(code, older):
+    """Each imports a file of its own for what it does (sets up its logs, or its
+    figures), which their records have: the cells ran again at every switch."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    records = []
+    for name in ("logs", "figures"):
+        code.write(f"mushin_t_{name}.py", "A = 1\n")
+        program = f"from mushin_t_tasks import task\nimport mushin_t_{name}\n"
+        code.write(f"mushin_t_by_{name}.py", program)
+        records.append(code.driver(f"mushin_t_by_{name}.py"))
+        assert f"mushin_t_{name} (file)" in records[-1]["code"]
+    for prior, now in (records, records[::-1]):
+        kept = stored(prior, older)
+        for _ in range(2):  # and once the older record has taken places on
+            assert changed_project_code(kept, now) == []
+            kept = stored(merge_project_records(kept, now))
 
 
 def test_no_entry_of_cache_dir_is_written_under_an_older_mushins_key():

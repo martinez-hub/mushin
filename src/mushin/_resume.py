@@ -6973,31 +6973,31 @@ def _swapped_files(prior: dict, current: dict) -> list[str]:
     """The project files that one record names and the other does not, where each
     names one: a file took another's place under code that reads the same
     (``try: from fast import K``, whose ``except ImportError:`` took ``slow``).
-    Files only new, or only gone, can be modules that one process alone finds.
-    Not for a notebook, whose kernel imports what its user happens to run, nor
-    for a record that had no room for every file (`_FILES_MAX`): which ones it
-    has depends on those that its process found. One without code is as good as
-    none."""
-    now, had = (
-        {k: d for k, d in each["code"].items() if k.endswith(" (file)")}
-        for each in (current, prior)
-    )
-    if any(k.endswith(" (notebook)") for k in current["code"]) or (
-        max(len(now), len(had)) >= _FILES_MAX
-    ):
+    A change unless none of them holds code.
+
+    Files only new, or only gone, can be modules that one process alone finds, or
+    that an earlier mushin did not record. And only where the driver script
+    defines some of what the cell runs, whose digest then covers what the script
+    imports: else the record also has what the program imports for its effect
+    (`_driver_modules`), and two programs that share a task module would compute
+    each other's cells again in turn."""
+    if not any(k.endswith(" (script)") for k in current["code"]):
         return []
-    came, went = (
-        {k for k, digest in one.items() if k not in other and digest != _no_code()}
-        for one, other in ((now, had), (had, now))
+    had, now = (
+        {k for k in each["code"] if k.endswith(" (file)")} for each in (prior, current)
     )
-    if not came or not went:
+    went, came = sorted(had - now), sorted(now - had)
+    digests = [prior["code"][k] for k in went] + [current["code"][k] for k in came]
+    if not went or not came or {*digests} == {_no_code()}:
         return []
-    return [f"{', '.join(sorted(went))}, now {', '.join(sorted(came))}"]
+    return [f"{', '.join(went)}, now {', '.join(came)}"]
 
 
-def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
+def _moved_since_unplaced(prior: dict, current: dict) -> list[str]:
     """`_moved_code` where the cell's record says no places (mushin 0.23.4 and
-    earlier): by the entries ``held`` that it has.
+    earlier): by the entries that it has. Where this finds no change, nor does the
+    next resume, for which the record has taken on the places of ``current``
+    (`merge_project_records`).
 
     The code is where it was if the record names its entry, unless the record
     is of code in a script or a notebook and none of this run's is in one. The
@@ -7011,7 +7011,7 @@ def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
     object or a method of, or that a partial binds, and the package of a script
     whose worker ran in another directory. An edit to that code went unnoticed.
     Its cells run again once, and the new record has it."""
-    code = current["code"]
+    held, code = prior["code"], current["code"]
     ran, runs = (
         {k for k in each if k.endswith((" (script)", " (notebook)")) and ":" not in k}
         for each in (held, code)
@@ -7029,19 +7029,16 @@ def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
         # its helpers' too, and a failed cell's record can name the scripts of
         # two attempts (`joined_project_records`).
         old |= ran
-    changed = []
-    if any(k.endswith(" (script)") for k in new & old):
-        files, had = ({k for k in e if k.endswith(" (file)")} for e in (code, held))
-        came = files - had
-        # Files only new, or only gone, can be a module that one process alone
-        # imported, or that an earlier mushin did not record. A script's own
-        # package always was.
-        if had - files or came & {f"{package} (file)" for _, _, package in places}:
-            # It was run as part of another package, or of none, which neither's
-            # entry names.
-            changed = [f"{k}, which the cell's record does not name" for k in came]
     says = _moved(sorted(old), sorted(new))
-    return [*changed, says] if says else changed
+    if says:
+        return [says]
+    # A script that was run as part of another package, or of none, which no entry
+    # of its own names: that package's always was recorded.
+    packages = {f"{package} (file)" for _, _, package in places}
+    return _swapped_files(prior, current) or [
+        f"{entry}, which the cell's record does not name"
+        for entry in sorted(packages & code.keys() - held.keys())
+    ]
 
 
 def _moved_code(prior: dict, current: dict) -> list[str]:
@@ -7073,7 +7070,7 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
         return []
     unplaced = not isinstance(prior.get("places"), dict)
     if unplaced:
-        changed = _moved_since_unplaced(prior["code"], current)
+        changed = _moved_since_unplaced(prior, current)
         targets = [(k, k.partition(":")[2].split(" ")[0]) for k in prior["code"]]
     else:
         changed = []
