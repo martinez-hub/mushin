@@ -1244,3 +1244,88 @@ def test_a_resume_sees_an_option_passed_to_run_and_not_one_read_through_a_global
 
     assert scores() == ["scores [0.1, 0.2]", "scores [0.1, 0.2]"]
     assert scores("--lr", "0.5") == ["scores [0.1, 0.2]", "scores [0.5, 1.0]"]
+
+
+def test_the_command_line_warning_is_as_the_resilience_guide_says(tmp_path):
+    """What the guide says that the warning does not see, that an option only an
+    unused method reads is named all the same, and that the filter it shows turns
+    the warning off. If mushin learns to tell one of these, the guide must stop
+    saying that it does not."""
+    import subprocess
+
+    page = (ROOT / "docs" / "guides" / "resilience.md").read_text(encoding="utf-8")
+    (silence,) = re.findall(r'`(warnings\.filterwarnings\("ignore", .*?\))`', page)
+    head = (
+        "import argparse, os, warnings\nimport config, mushin\n"
+        "parser = argparse.ArgumentParser()\n"
+        'parser.add_argument("--lr", type=float, default=0.1)\n'
+    )
+    parse = "ARGS = parser.parse_args()\n"
+    unused = (
+        f"{parse}class Model:\n"
+        "    def fit(self, x):\n        return x\n"
+        "    def export(self):\n        return ARGS.lr\n"
+        "def task(x):\n    return dict(v=Model().fit(x))\n"
+    )
+    # The task's file, what the program does before `run()`, and whether it warns.
+    studies = {
+        "globals()": (
+            f"{parse}def scaled(x):\n    return x * ARGS.lr\n"
+            'def task(x):\n    return dict(v=globals()["scaled"](x))\n',
+            "pass",
+            False,
+        ),
+        "__subclasses__()": (
+            f"class Base:\n    pass\n{parse}"
+            "class Scaled(Base):\n"
+            "    def fit(self, x):\n        return x * ARGS.lr\n"
+            "def task(x):\n    return dict(v=Base.__subclasses__()[0]().fit(x))\n",
+            "pass",
+            False,
+        ),
+        "another module's function": (
+            "def task(x):\n    return dict(v=config.CFG['lr'])\n",
+            "config.setup(parser.parse_args())",
+            False,
+        ),
+        "a task in another file": (
+            "from config import task\n",
+            "config.LR = parser.parse_args().lr",
+            False,
+        ),
+        "an environment variable": (
+            'LR = float(os.environ.get("LR", "1"))\n'
+            "def task(x):\n    return dict(v=LR)\n",
+            "pass",
+            False,
+        ),
+        "an unused method": (unused, "pass", True),
+        "an unused method, turned off": (unused, silence, False),
+    }
+    (tmp_path / "config.py").write_text(
+        "CFG = {}\nLR = 0.0\n"
+        'def setup(args):\n    CFG["lr"] = args.lr\n'
+        "def task(x):\n    return dict(v=LR)\n",
+        encoding="utf-8",
+    )
+    script = tmp_path / "study.py"
+    warned = {}
+    for study, (body, before, _) in studies.items():
+        script.write_text(
+            f'{head}{body}if __name__ == "__main__":\n'
+            f"    {before}\n"
+            "    mushin.sweep(task).run(\n"
+            '        x=mushin.multirun([1]), working_dir="wd", resume=True\n'
+            "    )\n",
+            encoding="utf-8",
+        )
+        done = subprocess.run(
+            [sys.executable, str(script), "--lr", "0.5"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        warned[study] = "reads the command line by itself" in done.stderr
+    assert warned == {study: says for study, (_, _, says) in studies.items()}
