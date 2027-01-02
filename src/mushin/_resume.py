@@ -2273,16 +2273,26 @@ def _script_digest(path: Path, roots: frozenset[str]):
     some branches (a ``try`` that binds it in each), it counts too: a
     recompute too many.
     ``imports`` are those of what counts."""
+    source, content = _content_key(path)
+    cache_key = (*content, tuple(sorted(roots)))
+    result = _SCRIPT_CACHE.get(cache_key)
+    if result is None:
+        module = _counted(source, path, roots)
+        result = (_short_hash(_canonical_dump(module).encode()), _import_pairs(module))
+        _cache_put(_SCRIPT_CACHE, cache_key, result)
+    return result
+
+
+def _counted(source: bytes, path: Path, roots: frozenset[str], main: bool = True):
+    """The statements of ``path``, whose text is ``source``, that count for its
+    top-level names ``roots`` (`_script_digest` says which), as a module's syntax
+    tree, each where it stands in the file. ``main=False`` leaves out the main
+    block, which does not run where the file is imported."""
     import ast
     import copy
     import symtable
     import warnings
 
-    source, content = _content_key(path)
-    cache_key = (*content, tuple(sorted(roots)))
-    hit = _SCRIPT_CACHE.get(cache_key)
-    if hit is not None:
-        return hit
     tree = ast.parse(source)
     defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     type_alias = getattr(ast, "TypeAlias", ())  # a `type` statement, 3.12+
@@ -3451,7 +3461,7 @@ def _script_digest(path: Path, roots: frozenset[str]):
             # imported (a spawn child re-imports it as __mp_main__). Both
             # count, the else marked as such, so moving a statement between
             # them is an edit.
-            statements += node.body + node.orelse
+            statements += (node.body if main else []) + node.orelse
             in_else.update(id(stmt) for stmt in node.orelse)
         else:
             statements.append(node)
@@ -3588,13 +3598,10 @@ def _script_digest(path: Path, roots: frozenset[str]):
             marker = ast.Name(id="<main else>", ctx=ast.Load())
             c = ast.If(test=marker, body=[ast.Pass()], orelse=[c])
         body.append(c)
-    module = _strip_tree(
+    return _strip_tree(
         ast.Module(body=body, type_ignores=[]),
-        main_guards=False,  # the script runs as __main__: its guards run too
+        main_guards=not main,  # a script runs as __main__: its guards run too
     )
-    result = (_short_hash(_canonical_dump(module).encode()), _import_pairs(module))
-    _cache_put(_SCRIPT_CACHE, cache_key, result)
-    return result
 
 
 #: The digest each loaded module (or driver script) had when this process

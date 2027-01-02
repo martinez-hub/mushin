@@ -9692,12 +9692,18 @@ class BaseWorkflow:
                         stacklevel=2,
                     )
 
+            from ._options import warn_of_command_line
             from ._resume import (
                 code_fingerprint,
                 code_identity,
                 driver_script_entries,
                 partial_task_cacheable,
             )
+
+            if resume or cache_dir:
+                warn_of_command_line(
+                    (self.task, self.pre_task), resume=resume, caching=bool(cache_dir)
+                )
 
             # Grid subsampling: pick a deterministic random subset of the job indices
             # 0..num_cells-1. Seeding on (num_cells, sample, sample_seed) makes the
