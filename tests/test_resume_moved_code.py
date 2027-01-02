@@ -628,7 +628,7 @@ PARTS = {
 }
 
 
-def in_a_worker(task, given, monkeypatch):
+def in_a_worker(task, given, monkeypatch, pre_task=None):
     """The record a worker takes of the driver's ``task``: its `__main__` is
     the launcher's, and what the driver took came with the runner, pickled."""
     given = pickle.loads(pickle.dumps(given))
@@ -636,7 +636,7 @@ def in_a_worker(task, given, monkeypatch):
         launcher = types.ModuleType("__main__")
         launcher.__file__ = pickle.__file__
         patch.setitem(sys.modules, "__main__", launcher)
-        return project_fingerprints(task, scripts=given)
+        return project_fingerprints(task, pre_task, scripts=given)
 
 
 @pytest.mark.parametrize("task", PARTS.values(), ids=PARTS)
@@ -677,15 +677,29 @@ def test_a_class_of_the_script_is_recorded_alike_in_every_process(
         ]
 
 
-@pytest.mark.parametrize("missed", ["bound beside an imported task", "called"])
+MISSED = {
+    "bound beside an imported task": "functools.partial(imported, net=Net)",
+    "called": "Net()",
+    "a method that it inherits": "Heir().train",
+    "a class method that it inherits": "Heir.build",
+}
+
+
+@pytest.mark.parametrize("role", ["task", "pre_task"])
+@pytest.mark.parametrize("missed", MISSED.values(), ids=MISSED)
 def test_a_class_that_an_older_worker_did_not_record_runs_again_once(
-    code, monkeypatch, missed
+    code, monkeypatch, missed, role
 ):
-    """Until mushin 0.23.4 a worker recorded no entry for these two, so an edit
-    to the class went unnoticed there. The cells that the driver ran have it."""
-    code.write("mushin_t_tasks.py", "def imported(a, net):\n    return net.build(a)\n")
-    head = "from mushin_t_tasks import imported" if "imported" in PARTS[missed] else ""
-    text = CLASSES.format(width=1, task=PARTS[missed], head=head)
+    """Until mushin 0.23.4 a worker recorded no entry for these, so an edit to
+    the class went unnoticed there. The cells that the driver ran have it."""
+    code.write(
+        "mushin_t_tasks.py",
+        "def imported(a, net=None):\n    return net.build(a)\n\n\nclass Base:\n"
+        "    def train(self, a):\n        return dict(v=a)\n\n"
+        "    @classmethod\n    def build(cls, a):\n        return dict(v=a)\n",
+    )
+    head = "from mushin_t_tasks import Base, imported\n\n\nclass Heir(Base):\n    pass"
+    text = CLASSES.format(width=1, task=missed, head=head)
     code.write("mushin_t_study.py", text)
     path = code.root / "mushin_t_study.py"
     main = types.ModuleType("__main__")
@@ -693,8 +707,9 @@ def test_a_class_that_an_older_worker_did_not_record_runs_again_once(
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "__main__", main)
         exec(compile(path.read_bytes(), str(path), "exec"), vars(main))
-        given = driver_script_entries((main.task, None))
-    now = in_a_worker(main.task, given, monkeypatch)
+        roots = (main.task, None) if role == "task" else (main.imported, main.task)
+        given = driver_script_entries(roots)
+    now = in_a_worker(roots[0], given, monkeypatch, roots[1])
     key = "mushin_t_study (script)"
     older = {"python": now["python"], "code": dict(now["code"])}
     assert changed_project_code(older, now) == []
@@ -743,6 +758,214 @@ def test_a_record_leaves_what_the_driver_took_as_it_was(code):
     assert given == kept
     assert records[0] == records[1] == records[2]
     assert records[0]["places"]["folders"] == ["mushin_t_lib"]
+
+
+def as_program(code, monkeypatch, file, package=None):
+    """The task of the program ``file``, and what its driver takes of it."""
+    code.forget()
+    path = code.root / file
+    main = types.ModuleType("__main__")
+    main.__file__, main.__package__ = str(path), package
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "__main__", main)
+        exec(compile(path.read_bytes(), str(path), "exec"), vars(main))
+        given = driver_script_entries((main.task, None))
+        here = project_fingerprints(main.task, scripts=given)
+    return main.task, given, here
+
+
+def test_code_that_a_worker_could_not_read_runs_again_where_it_is_read(
+    code, monkeypatch
+):
+    """A program whose name does not end in `.py` has no entry in a worker. Its
+    place is the same, which said that nothing had changed: an edit returned the
+    old results at every later resume."""
+    records = []
+    for bias in (0, 5):
+        code.write("mushin_t_study", TASK.format(bias=bias))
+        task, given, here = as_program(code, monkeypatch, "mushin_t_study")
+        records.append((here, in_a_worker(task, given, monkeypatch)))
+    (old, old_worker), (new, _) = records
+    assert old["places"] == old_worker["places"] == new["places"]
+    assert old["code"] and not old_worker["code"]
+    says = ["__main__ (file), which the cell's record does not name"]
+    assert changed_project_code(stored(old_worker), new) == says
+    assert changed_project_code(stored(old_worker), old) == says  # it cannot tell
+    assert changed_project_code(stored(old), old_worker) == []
+
+
+def test_a_pre_task_that_its_record_has_no_entry_of_is_an_edit(code):
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    code.write("mushin_t_prep.py", "def prepare(a):\n    pass\n")
+    code.forget()
+    tasks, prep = map(importlib.import_module, ("mushin_t_tasks", "mushin_t_prep"))
+    now = record_of(tasks.task, prep.prepare)
+    prior = stored(now)
+    del prior["code"]["mushin_t_prep (file)"]
+    assert changed_project_code(prior, now) == [
+        "mushin_t_prep (file), which the cell's record does not name"
+    ]
+
+
+@pytest.mark.parametrize("init", ["A = 1\n", None])
+def test_a_package_that_a_worker_cannot_find_is_no_folder(code, monkeypatch, init):
+    """`python -m pkg.run` that changes directory: a worker that starts there does
+    not find `pkg`, which is not to say that it has no ``__init__.py``."""
+    code.write("mushin_t_out/__init__.py", init or "")
+    if init is None:
+        (code.root / "mushin_t_out/__init__.py").unlink()
+    code.write("mushin_t_out/run.py", TASK.format(bias=0))
+    package = "mushin_t_out"
+    importlib.import_module(package)
+    task, given, here = as_program(code, monkeypatch, "mushin_t_out/run.py", package)
+    code.forget()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "path", [p for p in sys.path if p != str(code.root)])
+        there = in_a_worker(task, given, monkeypatch)
+    assert list(there["code"]) == ["run (script)"]
+    assert here["places"] == there["places"]
+    assert ("folders" in there["places"]) == (init is None)
+    for prior, now in ((here, there), (there, here)):
+        assert changed_project_code(stored(prior), now) == []
+    # An older record says only that it lacks the package's file, as it would
+    # had the script been run alone.
+    older = changed_project_code(stored(there, older=True), here)
+    missed = ["mushin_t_out (file), which the cell's record does not name"]
+    assert older == (missed if init else [])
+
+
+INSTALLED = {
+    "mushin_t_app/__init__.py": "",
+    "mushin_t_app/wraps.py": "import functools\n\n\ndef twice(f):\n"
+    "    @functools.wraps(f)\n    def g(a):\n        return f(a)\n\n    return g\n",
+    "mushin_t_app/tasks.py": "from contextlib import contextmanager\n\n"
+    "from mushin_t_app.wraps import twice\n\n\n@contextmanager\ndef quiet():\n"
+    "    yield\n\n\n@twice\n@quiet()\ndef task(a):\n    return dict(v=a)\n\n\n"
+    "def five(a):\n    pass\n\n\ndef seven(a):\n    pass\n",
+}
+
+
+@pytest.fixture
+def places_of_app(code, tmp_path, monkeypatch):
+    """The module `mushin_t_app.tasks`, installed or from its checkout."""
+    import mushin._resume as r
+
+    site, src = tmp_path / "site-packages", tmp_path / "src"
+    monkeypatch.setattr(r, "_installed_roots", lambda: {"mushin_t_app": (site,)})
+    r._foreign_by_path.cache_clear()
+    for root in (site, src):
+        for file, text in INSTALLED.items():
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
+            (root / file).write_text(text)
+    clean = list(sys.path)
+
+    def load(where):
+        code.forget()
+        monkeypatch.setattr(sys, "path", [str(tmp_path / where), *clean])
+        importlib.invalidate_caches()
+        return importlib.import_module("mushin_t_app.tasks")
+
+    yield load
+    r._foreign_by_path.cache_clear()
+
+
+def test_an_installed_project_is_where_its_checkout_is(places_of_app):
+    """Installed code has no entry, so an edit to it goes unnoticed; but the task
+    has not moved: the cells of both ran again at every turn."""
+    records = [record_of(places_of_app(w).task) for w in ("src", "site-packages")]
+    checkout, installed = records
+    assert checkout["code"] and not installed["code"]
+    assert checkout["places"] == installed["places"]
+    # Without the library's decorator, which another version of it can move.
+    entries = ["mushin_t_app.wraps (file)", "mushin_t_app.tasks (file)"]
+    assert [e for e, _, _ in checkout["places"]["task"]] == entries
+    assert changed_project_code(stored(checkout), installed) == []
+    # What ran installed cannot be compared with the checkout's files.
+    assert changed_project_code(stored(installed), checkout)
+
+
+def test_an_installed_pre_task_that_is_replaced_is_an_edit(code, places_of_app):
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    app = places_of_app("site-packages")
+    sys.path.append(str(code.root))
+    importlib.invalidate_caches()
+    task = importlib.import_module("mushin_t_tasks").task
+    five, seven, none = (record_of(task, p) for p in (app.five, app.seven, None))
+    where = "in mushin_t_app.tasks (file)"
+    assert changed_project_code(stored(five), seven) == [
+        f"pre_task: five {where}, now seven {where}"
+    ]
+    for prior, now in ((five, none), (none, five)):
+        (says,) = changed_project_code(stored(prior), now)
+        assert says.startswith("pre_task: mushin_t_app.tasks (file), ")
+    # The one that a run without any has is mushin's own.
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    assert record_of(task, MultiRunMetricsWorkflow.pre_task) == none
+
+
+@pytest.mark.parametrize("how", ["script", "module"])
+def test_a_file_that_takes_another_s_place_is_an_edit(code, how):
+    """Which a `try: import` finds: the task's file reads the same."""
+    text = "try:\n    from mushin_t_fast import K\nexcept ImportError:\n"
+    text += (
+        "    from mushin_t_slow import K\n\n\ndef task(a):\n    return dict(v=a * K)\n"
+    )
+    code.write("mushin_t_tasks.py", text)
+    code.write("mushin_t_slow.py", "K = 1\n")
+    prior = take(code, how, "mushin_t_tasks.py")
+    (code.root / "mushin_t_slow.py").unlink()
+    code.write("mushin_t_fast.py", "K = 5\n")
+    now = take(code, how, "mushin_t_tasks.py")
+    assert changed_project_code(stored(prior), now) == [
+        "mushin_t_slow (file), now mushin_t_fast (file)"
+    ]
+    both = stored(prior)
+    both["code"].update(now["code"])
+    assert changed_project_code(both, now) == []
+    assert changed_project_code(stored(now), both) == []
+
+
+def test_files_that_differ_for_another_reason_are_no_edit(code, monkeypatch):
+    """What a kernel has imported is its user's doing, and what a cut record has
+    is its process's: a worker that misses one file has one more at the end."""
+    code.write("mushin_t_tasks.py", TASK.format(bias=0))
+    prior = code.module("mushin_t_tasks")
+    now = copy.deepcopy(prior)
+    prior["code"]["mushin_t_plots (file)"] = "0"
+    now["code"]["mushin_t_tables (file)"] = "1"
+    assert changed_project_code(stored(prior), now) == [
+        "mushin_t_plots (file), now mushin_t_tables (file)"
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr("mushin._resume._FILES_MAX", 2)
+        assert changed_project_code(stored(prior), now) == []
+    for each in (prior, now):
+        each["code"]["helper (notebook)"] = "2"
+    assert changed_project_code(stored(prior), now) == []
+
+
+def test_no_entry_of_cache_dir_is_written_under_an_older_mushins_key():
+    """A record of no place at all (an installed task without a `pre_task`) had
+    it, so a run that then gained a `pre_task` took the results from before."""
+    from mushin.workflows import _TaskRunner
+
+    runner = types.SimpleNamespace(
+        cache_dir="cache", cache_ok=True, code_hash="h", code_roots=(1,)
+    )
+    place = [["mushin_t_prep (file)", "prepare", None]]
+    for entries in ({}, {"mushin_t_prep (file)": "0"}):
+        plain = {"python": "3.13", "code": entries}
+        records = [
+            plain,
+            {**plain, "places": {}},
+            {**plain, "places": {"task": place}},
+            {**plain, "places": {"pre_task": place}},
+        ]
+        written = {_TaskRunner._cache_key(runner, "c", r) for r in records}
+        read = {_TaskRunner._cache_key(runner, "c", r, placed=False) for r in records}
+        assert len(written) == len(records) and len(read) == 1
+        assert written.isdisjoint(read)
 
 
 @pytest.mark.parametrize("given", [{}, {"<driver modules>": []}])
@@ -1331,7 +1554,7 @@ def test_cache_dir_tells_which_file_the_task_is_from(tmp_path):
         places = json.dumps(status["code_deps"]["places"], sort_keys=True)
         was, older = (
             hashlib.sha256(k.encode()).hexdigest()[:32]
-            for k in (f"{key}:{places}", key)
+            for k in (f"{key}:places:{places}", key)
         )
         (tmp_path / "cache" / was).rename(tmp_path / "cache" / older)
         renamed.add(older)

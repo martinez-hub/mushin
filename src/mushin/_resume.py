@@ -1776,6 +1776,13 @@ def _find_file(name: str) -> str | None:
     """The file a module name denotes, without importing anything: the loaded
     module's, or the one the import system would load, walking a dotted name's
     packages (namespace packages included) by their directories."""
+    return _locate(name)[0]
+
+
+def _locate(name: str) -> tuple[str | None, bool]:
+    """``(file, folder)``: what `_find_file` says of module ``name``, and whether
+    the name was found to be a folder without an ``__init__.py`` (a namespace
+    package). A name this process cannot find is neither."""
     import importlib.util
     import os
     import sys
@@ -1783,18 +1790,22 @@ def _find_file(name: str) -> str | None:
     loaded = sys.modules.get(name)
     if loaded is not None:
         file = _module_attr(loaded, "__file__")
-        return file if isinstance(file, str) and file else None
+        if isinstance(file, str) and file:
+            return file, False
+        return None, _module_attr(loaded, "__path__") is not None
     parts = name.split(".")
     path = None
     spec = None
+    folder = False
     for i in range(len(parts)):
         dotted = ".".join(parts[: i + 1])
         if i > 0 and path is None:
             # The parent is a plain module, not a package: `from model import
             # train` names an attribute, and searching sys.path for `train`
             # would find an unrelated top-level file.
-            return None
+            return None, False
         loaded = sys.modules.get(dotted)
+        folder = False
         if loaded is not None:
             path = _module_attr(loaded, "__path__")
             spec = _module_attr(loaded, "__spec__")
@@ -1805,11 +1816,12 @@ def _find_file(name: str) -> str | None:
             try:
                 spec = importlib.util.find_spec(dotted)
             except Exception:  # noqa: BLE001 - a finder that raises
-                return None
+                return None, False
             if spec is None:
-                return None
+                return None, False
             if spec.origin is None and spec.submodule_search_locations is not None:
                 # A top-level namespace package: its directories on sys.path.
+                folder = True
                 path = [
                     os.path.join(e or os.curdir, dotted)
                     for e in sys.path
@@ -1822,13 +1834,14 @@ def _find_file(name: str) -> str | None:
         spec, portions = _find_in(dotted, list(path))
         if spec is None:
             if not portions:
-                return None
+                return None, False
             path = portions  # a namespace portion
+            folder = True
             continue
         path = spec.submodule_search_locations
     if spec is None or not spec.has_location or not spec.origin:
-        return None
-    return spec.origin
+        return None, folder
+    return spec.origin, False
 
 
 def _is_main_guard(node) -> bool:
@@ -6326,6 +6339,12 @@ def _script_package(namespace: dict) -> str | None:
     return package if isinstance(package, str) and package else None
 
 
+def _top_package(namespace: dict) -> str | None:
+    """The top-level package of the module with these globals."""
+    name = namespace.get("__name__")
+    return name.partition(".")[0] if isinstance(name, str) else None
+
+
 def _root_places(roots) -> dict[str, list]:
     """Where the code of the run's functions ``roots`` is defined, for
     `_moved_code`: ``{role: [[key, name, package], ...]}`` (`ROOT_ROLES`), for
@@ -6333,15 +6352,28 @@ def _root_places(roots) -> dict[str, list]:
     record's entry that covers it, ``name`` its own, and ``package`` the one that
     a script runs as part of (`_script_package`), else None. What a root is and
     wraps comes in that order; what it holds is sorted, since the arguments that
-    a partial binds can be written in any order. Foreign code has no place."""
+    a partial binds can be written in any order.
+
+    Foreign code has a place, though no entry, where it is from the package of
+    the root's innermost function: an installed function that becomes another,
+    or none, is then seen, and a project that is installed and run from its
+    checkout in turn is in one place. Other foreign code (a library's decorator,
+    an activation function) has none, as a new version of a library can move it
+    about, and mushin's own (the ``pre_task`` of a run without one) has none."""
     places: dict[str, list] = {}
     for role, root in zip(ROOT_ROLES, roots, strict=False):
         own: list = []
         held: list = []
-        for namespace, _, identity, depth in _root_definitions(root):
+        definitions = list(_root_definitions(root))
+        own_tops = [_top_package(space) for space, _, _, d in definitions if not d]
+        innermost = own_tops[-1] if own_tops else None
+        for namespace, _, identity, depth in definitions:
             kind, name = _definition_kind(namespace), _own_name(identity)
             if kind is None:
-                continue
+                top = _top_package(namespace)
+                if top in (None, "mushin") or top != innermost:
+                    continue
+                kind = "file"
             if kind == "script":
                 where = Path(namespace["__file__"]).stem
             else:
@@ -6445,10 +6477,18 @@ def driver_script_entries(roots) -> dict:
         for root in roots:
             if root is not None:
                 _root_entries(root, seeds, scripts, notebooks)
-        out: dict = {ROOT_PLACES: _root_places(roots)}
+        places = _root_places(roots)
+        out: dict = {ROOT_PLACES: places}
+        packaged = []
         for file, (namespace, names, objects) in scripts.items():
             digest, imports = _script_entry(file, namespace, names, objects)
-            out[file] = (digest, imports, _script_package(namespace))
+            package = _script_package(namespace)
+            out[file] = (digest, imports, package)
+            if package:
+                packaged.append(f"{package}.{Path(file).stem}")
+        # A worker that runs in another directory may not find these.
+        if folders := _plain_folders(packaged):
+            places[FOLDERS] = folders
         if notebooks:
             # A worker gets notebook code by value, without its cells' text:
             # the driver's entries are what its cells record.
@@ -6478,13 +6518,14 @@ def _plain_folders(modules) -> list[str]:
     """The packages that the project modules ``modules`` are in, at any depth,
     which are folders without an ``__init__.py``. Such a package has no entry, and
     nor has one whose file the record left out (a bound, a file that cannot be
-    read), so only this tells that it has gained one since (`_moved_code`)."""
+    read) or that this process cannot find (a worker in another directory), so
+    only this tells that it has gained one since (`_moved_code`)."""
     packages = {
         ".".join(parts[:depth])
         for parts in (module.split(".") for module in modules)
         for depth in range(1, len(parts))
     }
-    return sorted(package for package in packages if _find_file(package) is None)
+    return sorted(package for package in packages if _locate(package)[1])
 
 
 def _script_entries(
@@ -6652,7 +6693,8 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
     places = _root_places(roots) if scripts_given is None else given.get(ROOT_PLACES)
     if isinstance(places, dict):
         files = [k.removesuffix(" (file)") for k in code if k.endswith(" (file)")]
-        folders = _plain_folders([*packaged, *files])
+        found = _plain_folders([*packaged, *files])
+        folders = sorted({*found, *places.get(FOLDERS, [])})
         record["places"] = {**places, FOLDERS: folders} if folders else places
     return record
 
@@ -6851,12 +6893,12 @@ def joined_project_records(prior, current):
     return {**prior, **current, "code": {**prior["code"], **current["code"]}}
 
 
-def compared_places(record: dict) -> dict[str, list]:
+def compared_places(record: dict) -> dict[str, list] | None:
     """The places of ``record`` that `_moved_code` compares as such: all but
-    `FOLDERS`, whose change shows in the entries. Empty where it says none."""
+    `FOLDERS`, whose change shows in the entries. None where it says none."""
     places = record.get("places")
     if not isinstance(places, dict):
-        return {}
+        return None
     return {role: held for role, held in places.items() if role != FOLDERS}
 
 
@@ -6884,14 +6926,20 @@ def _moved(old: list, new: list) -> str | None:
     return f"{gone}, no longer where the run's functions are" if gone else None
 
 
+@functools.cache
+def _no_code() -> str:
+    """The digest of a file that holds no code."""
+    import ast
+
+    return _short_hash(_canonical_dump(ast.Module(body=[], type_ignores=[])).encode())
+
+
 def _changed_folders(prior: dict, current: dict) -> list[str]:
     """What `_moved_code` says of the packages that gained or lost their
     ``__init__.py`` between the two records: one that is a plain folder in either
     (`_plain_folders`) and has an entry in the other. Importing what is in it runs
     that file, or ran it. One without code is as good as none."""
-    import ast
-
-    empty = _short_hash(_canonical_dump(ast.Module(body=[], type_ignores=[])).encode())
+    empty = _no_code()
     changed = []
     for one, other, says in (
         (prior, current, "which the cell's record does not name"),
@@ -6906,6 +6954,47 @@ def _changed_folders(prior: dict, current: dict) -> list[str]:
     return changed
 
 
+def _unrecorded(prior: dict, current: dict) -> list[str]:
+    """The entries of the run's functions that ``current`` has and ``prior`` has
+    not: the process that computed the cell could not read that code (a
+    notebook's `%%time` cell, a program whose name does not end in ``.py``, a
+    module that only the driver finds), so its place says nothing of an edit."""
+    return sorted(
+        {
+            place[0]
+            for role in ROOT_ROLES
+            for place in current["places"].get(role, [])
+            if place[0] in current["code"] and place[0] not in prior["code"]
+        }
+    )
+
+
+def _swapped_files(prior: dict, current: dict) -> list[str]:
+    """The project files that one record names and the other does not, where each
+    names one: a file took another's place under code that reads the same
+    (``try: from fast import K``, whose ``except ImportError:`` took ``slow``).
+    Files only new, or only gone, can be modules that one process alone finds.
+    Not for a notebook, whose kernel imports what its user happens to run, nor
+    for a record that had no room for every file (`_FILES_MAX`): which ones it
+    has depends on those that its process found. One without code is as good as
+    none."""
+    now, had = (
+        {k: d for k, d in each["code"].items() if k.endswith(" (file)")}
+        for each in (current, prior)
+    )
+    if any(k.endswith(" (notebook)") for k in current["code"]) or (
+        max(len(now), len(had)) >= _FILES_MAX
+    ):
+        return []
+    came, went = (
+        {k for k, digest in one.items() if k not in other and digest != _no_code()}
+        for one, other in ((now, had), (had, now))
+    )
+    if not came or not went:
+        return []
+    return [f"{', '.join(sorted(went))}, now {', '.join(sorted(came))}"]
+
+
 def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
     """`_moved_code` where the cell's record says no places (mushin 0.23.4 and
     earlier): by the entries ``held`` that it has.
@@ -6917,10 +7006,11 @@ def _moved_since_unplaced(held: dict, current: dict) -> list[str]:
     ``pre_task`` that became another of its file, and a script run as part of
     another package where neither package has an ``__init__.py``.
 
-    One kind of record has no entry of code that did not move: a worker process
-    could not find a class of the script or notebook that an imported function's
-    partial binds, or that the task is an object of, so an edit to that class
-    went unnoticed. Its cells run again once, and the new record has it."""
+    Some records have no entry of code that did not move, as a worker process
+    could not find it: a class of the script or notebook that the function is an
+    object or a method of, or that a partial binds, and the package of a script
+    whose worker ran in another directory. An edit to that code went unnoticed.
+    Its cells run again once, and the new record has it."""
     code = current["code"]
     ran, runs = (
         {k for k in each if k.endswith((" (script)", " (notebook)")) and ":" not in k}
@@ -6975,8 +7065,10 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
 
     The places are compared for each of the run's functions: a ``pre_task`` in
     the task's own file is not in the entries' names, and two functions that
-    traded files have the entries they had. A record from mushin 0.23.4 or
-    earlier says no places (`_moved_since_unplaced`)."""
+    traded files have the entries they had. Code that is in its place and that
+    the cell's record has no entry of is a change too (`_unrecorded`), and so are
+    files that took others' place under it (`_swapped_files`). A record from
+    mushin 0.23.4 or earlier says no places (`_moved_since_unplaced`)."""
     if not isinstance(current.get("places"), dict):
         return []
     unplaced = not isinstance(prior.get("places"), dict)
@@ -6996,6 +7088,11 @@ def _moved_code(prior: dict, current: dict) -> list[str]:
                 or "its functions, now wrapped in another order"
             )
             changed.append(says if role == "task" else f"{role}: {says}")
+        if not changed:
+            changed = [
+                f"{entry}, which the cell's record does not name"
+                for entry in _unrecorded(prior, current)
+            ] or _swapped_files(prior, current)
     changed += _changed_folders(prior, current)
     # A `_target_` only counts where both records have one of its name: a
     # worker process cannot read the driver script's.

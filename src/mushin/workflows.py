@@ -5223,14 +5223,13 @@ class _TaskRunner:
         task-source fingerprints and of the project code the cell reaches
         (``deps``, its project-code record: the code, and where the run's
         functions are defined in it), or None if the first two are
-        unavailable (so an unresolvable cell is simply never cached). A cell
-        that reaches no project code keeps the two-part key, so its entries
-        from before the third part are still found.
+        unavailable (so an unresolvable cell is simply never cached).
 
         Two records that a resume tells apart have two keys. The digests of the
-        code alone (``placed=False``, the key of mushin 0.23.4 and earlier, and
-        of a record that says no places) do not tell which of its files the task
-        is from, so entries under that key are read (`_settle`), not written."""
+        code alone (``placed=False``, the key of mushin 0.23.4 and earlier, which
+        has no third part for a cell that reaches no project code) do not tell
+        which of its files the task is from, so entries under that key are read
+        (`_settle`) and none is written: a record that says no places says so."""
         if (
             not self.cache_dir
             or not self.cache_ok
@@ -5255,8 +5254,8 @@ class _TaskRunner:
             # The code only: its digests read alike on every Python version
             # (for one exception, see `changed_project_code`).
             payload += ":" + json.dumps(deps["code"], sort_keys=True)
-        if placed and (places := compared_places(deps)):
-            payload += ":" + json.dumps(places, sort_keys=True)
+        if placed:
+            payload += ":places:" + json.dumps(compared_places(deps), sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
     @staticmethod
@@ -10643,13 +10642,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             without its main block and docstrings: an edit anywhere in it
             re-runs the cells, and a comment, a docstring or formatting does
             not (so neither does a prompt a decorator reads from a
-            docstring). Code that moved counts as edited, once: the file that
-            defines the task (or ``pre_task``) has a new name, the function is
-            in another file, that file is started another way (``python -m
-            pkg.study`` for ``python study.py``), or a package gained or lost
-            its ``__init__.py``. The task function's own source is compared as text,
-            as before, so any edit to it re-runs its cells, a comment
-            included, and so are the values it closes over and the defaults
+            docstring). Code that moved counts as edited, once: the script or
+            module that defines the task (or ``pre_task``) has a new name, the
+            function is in another file, that file is started another way
+            (``python -m pkg.study`` for ``python study.py``), or a package
+            gained or lost an ``__init__.py`` with code in it. The task
+            function's own source is compared as text, as before, so any edit
+            to it re-runs its cells, a comment included, and so are the values it closes over and the defaults
             of its parameters that its source does not write as literals (a
             task a factory makes: ``def task(x, factor=scale)``), compared as
             a ``partial``'s arguments are, a function among any of them by its
