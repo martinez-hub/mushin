@@ -240,10 +240,11 @@ flaky download. If the fix is an edit to the task or to a project file its
 module imports (a helper, a constant), the completed cells were computed by
 the old code, so the resume re-runs them as well, with a warning naming the
 file. An edit anywhere in such a file counts; a comment, a docstring or
-formatting does not. In the driver script, only what the task's definition
-can reach by name counts (its helpers and constants), not the `run(...)`
-call, other top-level calls, `print` calls or what only they read, so
-extending the grid and resuming reuses the completed cells. A project module
+formatting does not. In the driver script (any program you run: `study.py`, a
+`study` with no ending, one that `runpy.run_path` runs), only what the task's
+definition can reach by name counts (its helpers and constants), not the
+`run(...)` call, other top-level calls, `print` calls or what only they read,
+so extending the grid and resuming reuses the completed cells. A project module
 that the driver script imports and never names again counts too, whether the
 script defines the task or imports it: such an import is there for what it
 does (`import my_models`, which registers the models). The task
